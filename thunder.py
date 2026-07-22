@@ -455,9 +455,14 @@ def metadata_value(info: Dict[str, Any], field: str, mode: str,
 
 
 def print_command(label: str, command: Sequence[str], verbose: bool) -> None:
-    print(f"{label}: {command_text(command)}")
     if verbose:
+        print(f"  [{label}] {command_text(command)}")
         sys.stdout.flush()
+
+
+def print_status(test_id: str, status: str, end: str = "\n") -> None:
+    sys.stdout.write(f"\r\033[K  {test_id}: {status}{end}")
+    sys.stdout.flush()
 
 
 def run_process(command: Sequence[str], cwd: Path, stdout_path: Path, stderr_path: Path,
@@ -478,8 +483,6 @@ def run_process(command: Sequence[str], cwd: Path, stdout_path: Path, stderr_pat
     finally:
         stdout_stream.close()
         stderr_stream.close()
-    if verbose:
-        print(f"Completed with exit code {process.returncode}")
 
 
 def configure_and_build(config: Dict[str, Any], args: argparse.Namespace,
@@ -494,10 +497,12 @@ def configure_and_build(config: Dict[str, Any], args: argparse.Namespace,
     if not configure:
         raise ThunderError("build.configure_command must be configured")
     if args.dry_run:
-        print_command("configure", configure, args.verbose)
+        print_command("configure", configure, True)
     else:
         print_command("configure", configure, args.verbose)
-        result = subprocess.run(configure, cwd=str(project_root))
+        result = subprocess.run(configure, cwd=str(project_root),
+                                stdout=subprocess.DEVNULL if not args.verbose else None,
+                                stderr=subprocess.DEVNULL if not args.verbose else None)
         if result.returncode != 0:
             return False
 
@@ -511,10 +516,12 @@ def configure_and_build(config: Dict[str, Any], args: argparse.Namespace,
         if targets:
             build_command.extend(["--target", *targets])
         if args.dry_run:
-            print_command("build", build_command, args.verbose)
+            print_command("build", build_command, True)
             return True
         print_command("build", build_command, args.verbose)
-        return subprocess.run(build_command, cwd=str(project_root)).returncode == 0
+        return subprocess.run(build_command, cwd=str(project_root),
+                              stdout=subprocess.DEVNULL if not args.verbose else None,
+                              stderr=subprocess.DEVNULL if not args.verbose else None).returncode == 0
     return True
 
 
@@ -536,7 +543,9 @@ def per_test_build(config: Dict[str, Any], args: argparse.Namespace, project_roo
     print_command("build", build_command, args.verbose)
     if args.dry_run:
         return True, binary
-    result = subprocess.run(build_command, cwd=str(project_root))
+    result = subprocess.run(build_command, cwd=str(project_root),
+                            stdout=subprocess.DEVNULL if not args.verbose else None,
+                            stderr=subprocess.DEVNULL if not args.verbose else None)
     return result.returncode == 0, binary
 
 
@@ -579,10 +588,10 @@ def run_build_plan(configure_command: List[str], build_command: List[str],
     build_stderr = artifact / "build.stderr.log"
     with build_stdout.open("w", encoding="utf-8") as stdout_stream:
         with build_stderr.open("w", encoding="utf-8") as stderr_stream:
-            for command in [configure_command, build_command]:
+            for step, command in [("configure", configure_command), ("build", build_command)]:
                 if not command:
                     continue
-                print_command("build", command, args.verbose)
+                print_command(step, command, args.verbose)
                 result = subprocess.run(
                     command, cwd=str(project_root),
                     stdout=stdout_stream, stderr=stderr_stream,
@@ -662,8 +671,9 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
     if args.dry_run:
         for build_step in [configure_command, build_command]:
             if build_step:
-                print_command("build", build_step, args.verbose)
+                print_command("build", build_step, True)
     if run_mode != "slurm" and not args.dry_run:
+        print_status(str(test["id"]), "Building...")
         if not run_build_plan(
             configure_command, build_command, project_root, artifact, args
         ):
@@ -717,7 +727,7 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
         return False
     test["run_directory"] = run_directory
     if args.dry_run and run_mode != "slurm":
-        print(f"run {test['id']}: {command}")
+        print(f"  {test['id']}: run {command}")
         return True
 
     if run_mode == "slurm":
@@ -802,13 +812,17 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
             *run_steps,
         ])
         slurm_command.extend(["--wrap", wrapped])
-        print_command("run", slurm_command, args.verbose)
+        print_command("slurm", slurm_command, args.verbose)
         if args.dry_run:
+            print(f"  {test['id']}: sbatch --wait ...")
             return True
-        result = subprocess.run(slurm_command, cwd=str(project_root), env=environment)
+        print_status(str(test["id"]), "Waiting...")
+        result = subprocess.run(slurm_command, cwd=str(project_root), env=environment,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return_code = result.returncode
     else:
-        print(f"run {test['id']}: {command}")
+        print_status(str(test["id"]), "Running...")
+        print_command("run", ["bash", "-lc", command], args.verbose)
         return_code = run_process(
             ["bash", "-lc", command], run_directory, stdout_path, stderr_path,
             timeout_value, environment, args.verbose
@@ -831,23 +845,33 @@ def list_tests(tests: Iterable[Dict[str, Any]]) -> None:
         print(f"{test['id']}\t{tags}\t{test['directory']}\t{test['metadata']}")
 
 
+def format_result(test_id: str, passed: bool, dry_run: bool = False) -> str:
+    if dry_run:
+        return f"  {test_id}: DRY-RUN"
+    if passed:
+        return f"  \033[32m✓\033[0m {test_id}: PASS"
+    return f"  \033[31m✗\033[0m {test_id}: FAIL"
+
+
 def execute_selected_tests(config: Dict[str, Any], args: argparse.Namespace,
                            project_root: Path, selected: List[Dict[str, Any]],
                            run_root: Path) -> List[Tuple[str, bool]]:
     run_root.mkdir(parents=True, exist_ok=True)
     results: List[Tuple[str, bool]] = []
-    for test in selected:
+    total = len(selected)
+    for index, test in enumerate(selected, start=1):
         artifact = run_root / str(test["id"])
         artifact.mkdir(parents=True, exist_ok=True)
         test_config = test["config"]
         test_root = test["project_root"]
         build = provider_config(test_config, test, "build", test_config.get("build", {}))
+        if not args.dry_run:
+            print_status(str(test["id"]), f"[{index}/{total}] Submitting...")
         passed = run_test(
             test_config, args, test_root, test, artifact, test_root, build
         )
         results.append((str(test["id"]), passed))
-        status = "DRY-RUN" if args.dry_run else ("PASS" if passed else "FAIL")
-        print(f"{test['id']}: {status}")
+        print(f"\r\033[K{format_result(str(test['id']), passed, args.dry_run)}")
     (run_root / "summary.txt").write_text(
         "\n".join(f"{name}\t{'PASS' if passed else 'FAIL'}" for name, passed in results) + "\n",
         encoding="utf-8",
@@ -911,13 +935,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for test in selected:
             artifact = latest_artifact(artifact_root, str(test["id"]))
             if artifact is None:
-                print(f"{test['id']}: no artifact found", file=sys.stderr)
+                print(f"  \033[31m✗\033[0m {test['id']}: no artifact found", file=sys.stderr)
                 success = False
                 continue
             passed, message = run_check(
                 test["config"], test, artifact, test["project_root"], args
             )
-            print(f"{test['id']}: {'PASS' if passed else 'FAIL'} {message}")
+            if passed:
+                print(f"  \033[32m✓\033[0m {test['id']}: PASS")
+            else:
+                print(f"  \033[31m✗\033[0m {test['id']}: FAIL ({message})")
             success = success and passed
         return 0 if success else 1
 
@@ -938,6 +965,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         if not selected:
             continue
+        if len(phases) > 1:
+            print(f"\n{'─' * 40}")
+            print(f"  Phase: {phase} ({len(selected)} tests)")
+            print(f"{'─' * 40}")
+        elif not args.dry_run:
+            print(f"\n  THUNDER: Running {len(selected)} tests (mode={phase})\n")
         phase_root = run_root / phase if len(phases) > 1 else run_root
         phase_results.extend(
             (f"{phase}/{name}" if len(phases) > 1 else name, passed)
@@ -956,6 +989,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         encoding="utf-8",
     )
     success = all(passed for _, passed in phase_results)
+    total_pass = sum(1 for _, passed in phase_results if passed)
+    total_fail = len(phase_results) - total_pass
+    print(f"\n{'═' * 40}")
+    if success:
+        print(f"  \033[32mAll {len(phase_results)} tests passed.\033[0m")
+    else:
+        print(f"  \033[31m{total_fail} failed\033[0m, {total_pass} passed"
+              f" ({len(phase_results)} total)")
+        print()
+        for name, passed in phase_results:
+            if not passed:
+                print(f"    \033[31m✗\033[0m {name}")
+    print(f"{'═' * 40}\n")
     if success and not args.keep_artifacts and not args.dry_run:
         import shutil
         shutil.rmtree(run_root)
