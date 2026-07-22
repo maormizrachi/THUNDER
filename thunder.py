@@ -5,15 +5,50 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import math
 import os
+import signal
 import shlex
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+
+# Global registry of SLURM job IDs submitted by this process.
+_active_job_ids: Set[str] = set()
+_nohup_mode: bool = False
+
+
+def _cancel_all_jobs(signum: Optional[int] = None, frame: Any = None) -> None:
+    """Cancel all SLURM jobs submitted by this THUNDER session."""
+    if _nohup_mode or not _active_job_ids:
+        if signum:
+            raise SystemExit(130)
+        return
+    ids = list(_active_job_ids)
+    _active_job_ids.clear()
+    sys.stdout.write(f"\n\033[33mInterrupt received — cancelling {len(ids)} SLURM job(s)...\033[0m\n")
+    sys.stdout.flush()
+    subprocess.run(["scancel", *ids],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sys.stdout.write("\033[33mAll jobs cancelled.\033[0m\n")
+    sys.stdout.flush()
+    raise SystemExit(130)
+
+
+def register_job_id(job_id: str) -> None:
+    """Register a SLURM job ID for cleanup on interrupt."""
+    if job_id:
+        _active_job_ids.add(job_id)
+
+
+def unregister_job_id(job_id: str) -> None:
+    """Remove a completed job ID from the cleanup set."""
+    _active_job_ids.discard(job_id)
 
 
 class ThunderError(RuntimeError):
@@ -219,6 +254,8 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
     parser.add_argument("--no-concurrent", action="store_true", help="Run tests sequentially")
     parser.add_argument("--concurrent", type=int, default=0, metavar="N",
                         help="Max concurrent tests (0=unlimited, default)")
+    parser.add_argument("--nohup", action="store_true",
+                        help="Do not cancel SLURM jobs on interrupt (non-interactive)")
     add_config_options(parser, config)
     return parser
 
@@ -673,6 +710,8 @@ def sbatch_submit(command: List[str], cwd: Path, env: Dict[str, str]) -> Tuple[i
         if word.isdigit():
             job_id = word
             break
+    if job_id:
+        register_job_id(job_id)
     return (0, job_id) if job_id else (1, "")
 
 
@@ -694,6 +733,7 @@ def wait_for_job(job_id: str, test_id: str, status_label: str,
             suffix = f"  \033[2m→ {log_path}\033[0m" if log_path else ""
             print_status(test_id, f"{status_label}...{suffix}")
             shown_running = True
+    unregister_job_id(job_id)
     exit_result = subprocess.run(
         ["sacct", "-j", job_id, "--format=ExitCode", "-n", "-P", "--noconvert"],
         capture_output=True, text=True
@@ -1035,6 +1075,8 @@ def set_job_status(job: Dict[str, Any], status: str) -> None:
     job["status"] = status
     if status in TERMINAL_STATES and "end_time" not in job:
         job["end_time"] = time.time()
+        unregister_job_id(job.get("build_job_id", ""))
+        unregister_job_id(job.get("run_job_id", ""))
 
 
 def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
@@ -1586,6 +1628,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser_config = merged_config_options(contexts, config)
     parser = build_parser(parser_config, config_path)
     args = parser.parse_args(argv)
+
+    global _nohup_mode
+    _nohup_mode = args.nohup
+    if not _nohup_mode:
+        signal.signal(signal.SIGINT, _cancel_all_jobs)
+        signal.signal(signal.SIGTERM, _cancel_all_jobs)
+
     for option in config_options(parser_config):
         mode_when_true = option.get("mode_when_true")
         if mode_when_true and as_bool(getattr(args, option_dest(option), False)):
