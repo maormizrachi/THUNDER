@@ -197,7 +197,7 @@ The same commands work directly with the package:
 | --- | --- |
 | `--list-tests` | Discover and print tests without building or running |
 | `--test ID` | Select one test; repeat the option to select several |
-| `--mode serial\|mpi\|all` | Filter tests by their `TAGS` |
+| `--mode serial\|mpi\|all\|serial_then_mpi` | Filter tests; `serial_then_mpi` completes the serial phase before submitting MPI tests |
 | `--nproc N` | Build with `N` parallel jobs |
 | `--dry-run` | Print configure, build, and run commands without executing |
 | `--local` | Run SLURM-configured tests directly |

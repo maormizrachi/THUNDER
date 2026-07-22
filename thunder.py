@@ -199,7 +199,7 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
                         help="THUNDER project config.json path")
     parser.add_argument("--list-tests", action="store_true", help="List discovered tests and exit")
     parser.add_argument("--test", action="append", help="Run only this test; repeatable")
-    parser.add_argument("--mode", choices=["serial", "mpi", "all"],
+    parser.add_argument("--mode", choices=["serial", "mpi", "all", "serial_then_mpi"],
                         default=str(defaults.get("mode", "all")),
                         help="Filter tests by TAGS")
     parser.add_argument("--nproc", type=int, default=os.cpu_count() or 1,
@@ -356,7 +356,7 @@ def test_matches_mode(test: Dict[str, Any], mode: str) -> bool:
 
 
 def selected_tests(tests: List[Dict[str, Any]], args: argparse.Namespace,
-                   config: Dict[str, Any]) -> List[Dict[str, Any]]:
+                   config: Dict[str, Any], strict_mode: bool = True) -> List[Dict[str, Any]]:
     selected = [test for test in tests if test_matches_mode(test, args.mode)]
     if args.test:
         wanted = set(args.test)
@@ -368,7 +368,7 @@ def selected_tests(tests: List[Dict[str, Any]], args: argparse.Namespace,
         ]
         unknown = wanted - {str(test["id"]) for test in selected}
         unknown -= aliases
-        if unknown:
+        if unknown and strict_mode:
             raise ThunderError("Unknown or mode-filtered test: " + ", ".join(sorted(unknown)))
     return selected
 
@@ -831,6 +831,30 @@ def list_tests(tests: Iterable[Dict[str, Any]]) -> None:
         print(f"{test['id']}\t{tags}\t{test['directory']}\t{test['metadata']}")
 
 
+def execute_selected_tests(config: Dict[str, Any], args: argparse.Namespace,
+                           project_root: Path, selected: List[Dict[str, Any]],
+                           run_root: Path) -> List[Tuple[str, bool]]:
+    run_root.mkdir(parents=True, exist_ok=True)
+    results: List[Tuple[str, bool]] = []
+    for test in selected:
+        artifact = run_root / str(test["id"])
+        artifact.mkdir(parents=True, exist_ok=True)
+        test_config = test["config"]
+        test_root = test["project_root"]
+        build = provider_config(test_config, test, "build", test_config.get("build", {}))
+        passed = run_test(
+            test_config, args, test_root, test, artifact, test_root, build
+        )
+        results.append((str(test["id"]), passed))
+        status = "DRY-RUN" if args.dry_run else ("PASS" if passed else "FAIL")
+        print(f"{test['id']}: {status}")
+    (run_root / "summary.txt").write_text(
+        "\n".join(f"{name}\t{'PASS' if passed else 'FAIL'}" for name, passed in results) + "\n",
+        encoding="utf-8",
+    )
+    return results
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     bootstrap = argparse.ArgumentParser(add_help=False)
     bootstrap.add_argument("--thunder-config", required=True)
@@ -848,9 +872,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.mode == str(config.get("defaults", {}).get("mode", "all")):
                 args.mode = str(mode_when_true)
     mode_profiles = config.get("mode_profiles", {})
+    profile_explicit = any(
+        option_dest(option) in {"profile", "config"} and
+        getattr(args, option_dest(option), None) is not None
+        for option in config_options(parser_config)
+    )
     for profile_dest in ("profile", "config"):
         if hasattr(args, profile_dest) and getattr(args, profile_dest) is None:
-            setattr(args, profile_dest, mode_profiles.get(args.mode, "Release"))
+            profile_mode = "mpi" if args.mode == "serial_then_mpi" else args.mode
+            setattr(args, profile_dest, mode_profiles.get(profile_mode, "Release"))
     project_root = resolve_project_root(config, config_path)
     if args.clean_results:
         artifact_root = Path(args.artifact_dir or config.get("artifact_root", "regression_results"))
@@ -868,11 +898,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.list_tests:
         list_tests(tests)
         return 0
-    selected = selected_tests(tests, args, config)
-    if not selected:
-        raise ThunderError("No tests selected")
-
     if args.recheck:
+        if args.mode == "serial_then_mpi":
+            raise ThunderError("--recheck cannot be combined with --mode serial_then_mpi")
+        selected = selected_tests(tests, args, config)
+        if not selected:
+            raise ThunderError("No tests selected")
         artifact_root = Path(args.artifact_dir or config.get("artifact_root", "regression_results"))
         if not artifact_root.is_absolute():
             artifact_root = project_root / artifact_root
@@ -894,26 +925,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not artifact_root.is_absolute():
         artifact_root = project_root / artifact_root
     run_root = artifact_root / time.strftime("%Y%m%d_%H%M%S")
-    run_root.mkdir(parents=True, exist_ok=True)
-    results: List[Tuple[str, bool]] = []
-    for test in selected:
-        artifact = run_root / str(test["id"])
-        artifact.mkdir(parents=True, exist_ok=True)
-        test_config = test["config"]
-        test_root = test["project_root"]
-        build = provider_config(test_config, test, "build", test_config.get("build", {}))
-        passed = run_test(
-            test_config, args, test_root, test, artifact, test_root, build
+    phase_results: List[Tuple[str, bool]] = []
+    phases = ["serial", "mpi"] if args.mode == "serial_then_mpi" else [args.mode]
+    for phase in phases:
+        args.mode = phase
+        if not profile_explicit:
+            for profile_dest in ("profile", "config"):
+                if hasattr(args, profile_dest):
+                    setattr(args, profile_dest, mode_profiles.get(phase, "Release"))
+        selected = selected_tests(
+            tests, args, config, strict_mode=len(phases) == 1
         )
-        results.append((str(test["id"]), passed))
-        status = "DRY-RUN" if args.dry_run else ("PASS" if passed else "FAIL")
-        print(f"{test['id']}: {status}")
-    summary = run_root / "summary.txt"
-    summary.write_text(
-        "\n".join(f"{name}\t{'PASS' if passed else 'FAIL'}" for name, passed in results) + "\n",
+        if not selected:
+            continue
+        phase_root = run_root / phase if len(phases) > 1 else run_root
+        phase_results.extend(
+            (f"{phase}/{name}" if len(phases) > 1 else name, passed)
+            for name, passed in execute_selected_tests(
+                config, args, project_root, selected, phase_root
+            )
+        )
+    if not phase_results:
+        raise ThunderError("No tests selected")
+    run_root.mkdir(parents=True, exist_ok=True)
+    (run_root / "summary.txt").write_text(
+        "\n".join(
+            f"{name}\t{'PASS' if passed else 'FAIL'}"
+            for name, passed in phase_results
+        ) + "\n",
         encoding="utf-8",
     )
-    success = all(passed for _, passed in results)
+    success = all(passed for _, passed in phase_results)
     if success and not args.keep_artifacts and not args.dry_run:
         import shutil
         shutil.rmtree(run_root)
