@@ -4,128 +4,202 @@ THUNDER is the **Test Harness for Unified Numerical Development, Evaluation,
 and Regression**. It is a small, dependency-free regression runner intended
 to be embedded into numerical simulation projects as a submodule.
 
-## Quick start
+## How THUNDER is organized
 
-Create a project configuration and a test directory:
+THUNDER has two interfaces:
 
-```text
-my-project/
-├── config.json
-└── examples/
-    └── smoke/
-        ├── REGRESSION_INFO
-        └── smoke.py
+1. **Programmer side** — project configuration and test metadata describe what
+   exists, how it is built, how it runs, and how it is checked.
+2. **User side** — `run_all.sh` exposes a consistent command-line interface
+   for discovering, selecting, building, running, and rechecking tests.
+
+The runner is repository-neutral. Project-specific differences belong in
+`config.json`; benchmark-specific differences belong in each test's
+`REGRESSION_INFO`.
+
+## Programmer side
+
+### 1. Add THUNDER to a project
+
+THUNDER is normally added as a submodule:
+
+```bash
+git submodule add git@github.com:maormizrachi/THUNDER.git regression_tests/THUNDER
 ```
 
-`config.json`:
+Keep a small project wrapper at `regression_tests/run_all.sh`. The wrapper
+selects the project configuration and forwards all user arguments:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec "${ROOT}/regression_tests/THUNDER/run_all.sh" \
+  --config "${ROOT}/regression_tests/config.json" "$@"
+```
+
+### 2. Configure the project
+
+`config.json` tells THUNDER how this project differs from another project.
+It defines:
+
+- `project_root`: the project directory relative to `config.json`;
+- `discovery.test_roots`: directories to scan for tests;
+- `discovery.metadata`: normally `REGRESSION_INFO`;
+- `build` or provider-specific `builds`: grouped CMake builds or per-test
+  commands;
+- `run` or provider-specific `runs`: direct/SLURM defaults and binary
+  environment variables;
+- `checks`: project check-library locations;
+- `options`: project-specific command-line options and their CMake mappings;
+- `environment`: variables exported to test commands.
+
+For example:
 
 ```json
 {
   "schema_version": 1,
-  "project_root": ".",
+  "project_root": "..",
   "discovery": {
-    "test_roots": ["examples"],
-    "metadata": "REGRESSION_INFO"
-  },
-  "build": {
-    "mode": "grouped",
-    "build_dir": "build_regression",
-    "configure_command": ["cmake", "-S", "{project_root}", "-B", "{build_dir}"],
-    "build_command": ["cmake", "--build", "{build_dir}", "-j", "{nproc}"],
-    "binary": "{build_dir}/examples/{build_target}"
-  },
-  "run": {
-    "default_command": "{binary}",
-    "binary_environment": "THUNDER_BIN"
+    "metadata": "REGRESSION_INFO",
+    "test_roots": [
+      {"path": "regression_tests/cases", "namespace": "rich"},
+      {"path": "source/monte/examples", "namespace": "storm"}
+    ]
   },
   "options": [
     {
-      "flags": ["--with-mpi"],
-      "dest": "with_mpi",
-      "type": "bool",
-      "help": "Build MPI-enabled tests",
-      "cmake": {"PROJECT_WITH_MPI": "ON"}
+      "flags": ["--build-type"],
+      "dest": "build_type",
+      "type": "enum",
+      "choices": ["Release", "Debug"],
+      "default": "Release",
+      "help": "CMake build type",
+      "cmake": {"CMAKE_BUILD_TYPE": "{value}"}
     }
   ]
 }
 ```
 
-`examples/smoke/REGRESSION_INFO`:
+Configured options automatically appear in `--help`. A CMake mapping can be
+fixed, such as `"PROJECT_WITH_MPI": "ON"`, or value-based, such as
+`"CMAKE_BUILD_TYPE": "{value}"`.
+
+### 3. Add a test
+
+No central test registry is needed. A directory is automatically a test when
+it contains the configured metadata file:
+
+```text
+examples/
+└── smoke/
+    ├── REGRESSION_INFO
+    └── main.cpp
+```
+
+`REGRESSION_INFO` is safe `KEY=value` data. THUNDER parses it; it never
+sources the file as shell code:
 
 ```bash
 TAGS="serial"
+BUILD_TARGET="smoke"
+RUN_COMMAND="${THUNDER_BIN}"
+TIMEOUT=60
 CHECK_FUNCTION="check_smoke"
-TIMEOUT=30
 ```
 
-The metadata file is parsed as safe `KEY=value` data; it is never sourced as
-shell code. Every directory below a configured `test_roots` entry containing
-the configured metadata filename is automatically considered a test.
+The test ID defaults to the directory-relative name. If two configured roots
+contain the same ID, THUNDER adds the root namespace, for example
+`rich/marshak_wave_1` and `storm/marshak_wave_1`.
 
-Run:
+Useful metadata fields include:
 
-```bash
-./THUNDER/run_all.sh --config config.json --list-tests
-./THUNDER/run_all.sh --config config.json --test smoke
-./THUNDER/run_all.sh --config config.json --dry-run
-```
-
-## Project integration
-
-Projects normally keep only a small wrapper:
-
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-exec python3 "$ROOT/regression_tests/THUNDER/thunder.py" \
-  --config "$ROOT/regression_tests/config.json" "$@"
-```
-
-The project `config.json` describes project-specific source/build layouts,
-test roots, checks, CMake options, executable lookup, and environment setup.
-The common runner owns discovery, filtering, build execution, direct/SLURM
-execution, artifacts, summaries, and recheck.
-
-## `REGRESSION_INFO`
-
-The following fields are understood by the common runner:
-
-| Field | Meaning |
+| Field | Purpose |
 | --- | --- |
-| `TAGS` | Space-separated `serial`, `mpi`, or project-defined tags |
-| `TEST_ID` | Optional explicit ID; otherwise directory-relative name |
-| `BUILD_TARGET` | Grouped-build target name |
-| `BUILD_TEST_NAME` | Per-test build source/name |
-| `BUILD_ARGS` | Additional per-test build arguments |
-| `RUN_COMMAND` | Shell command executed from the test directory |
-| `RUN_ARGS` | Additional safely split run arguments |
+| `TAGS` | `serial`, `mpi`, or project-defined tags |
+| `TEST_ID` | Optional explicit ID |
+| `BUILD_TARGET` | Target for a grouped build |
+| `BUILD_TEST_NAME` | Source/name for a per-test build |
+| `BUILD_ARGS` | Additional build arguments |
+| `RUN_COMMAND` | Command executed from the run directory |
+| `RUN_ARGS` | Additional arguments; JSON arrays are supported |
 | `RUN_MODE` | `direct` or `slurm` |
-| `TIMEOUT` | Runtime timeout in seconds |
+| `RUN_DIR_REL` | Optional project-relative run directory |
+| `TIMEOUT` | Runtime limit in seconds |
 | `MPI_NP` / `SLURM_NTASKS` | Requested MPI ranks |
-| `SLURM_PARTITION` | Per-test partition |
-| `SLURM_NODES` | Per-test node count |
-| `SLURM_MEM_PER_CPU` | Per-test memory request |
-| `CHECK_FUNCTION` | Function in the configured check library |
+| `SLURM_PARTITION` | SLURM partition |
+| `SLURM_NODES` | Requested nodes |
+| `SLURM_MEM_PER_CPU` | Requested memory per CPU |
+| `CHECK_FUNCTION` | Function from the configured check library |
 
-List and-valued fields may use JSON arrays, for example
-`RUN_ARGS=["--small", "10"]`.
+Mode-specific fields such as `RUN_COMMAND_SERIAL`, `RUN_COMMAND_MPI`,
+`RUN_MODE_SERIAL`, and `SLURM_NTASKS_MPI` can describe one test's serial and
+MPI variants without duplicating its directory or source.
 
-## Configuration options and CMake
+### 4. Provide checks
 
-Options declared in `config.json` are added to `--help` automatically. An
-option can map directly to CMake:
+Checks remain project-owned. A configured `CHECK_FUNCTION` is called with:
 
-```json
-{
-  "flags": ["--build-type"],
-  "dest": "build_type",
-  "type": "enum",
-  "choices": ["Release", "Debug"],
-  "default": "Release",
-  "cmake": {"CMAKE_BUILD_TYPE": "{value}"}
-}
+```text
+check_function run_directory start_epoch stdout_log stderr_log
 ```
 
-Use `--dry-run` to print the resolved configure, build, and run commands.
+It returns zero for success and sets `REGRESSION_CHECK_MSG` to a human-readable
+result. Reference data, numerical tolerances, and plotting scripts stay next
+to the project or benchmark; THUNDER only invokes the check.
 
+## User side
+
+Run the project wrapper from the project root:
+
+```bash
+./regression_tests/run_all.sh --list-tests
+./regression_tests/run_all.sh --mode serial
+./regression_tests/run_all.sh --with-mpi
+./regression_tests/run_all.sh --test smoke
+```
+
+The same commands work directly with the package:
+
+```bash
+./regression_tests/THUNDER/run_all.sh \
+  --config regression_tests/config.json --list-tests
+```
+
+### Common options
+
+| Option | Effect |
+| --- | --- |
+| `--list-tests` | Discover and print tests without building or running |
+| `--test ID` | Select one test; repeat the option to select several |
+| `--mode serial\|mpi\|all` | Filter tests by their `TAGS` |
+| `--nproc N` | Build with `N` parallel jobs |
+| `--dry-run` | Print configure, build, and run commands without executing |
+| `--local` | Run SLURM-configured tests directly |
+| `--partition NAME` | Override the SLURM partition |
+| `--verbose` | Print additional command information |
+| `--keep-artifacts` | Keep successful run artifacts |
+| `--artifact-dir PATH` | Override the artifact root |
+| `--recheck` | Run checks against the latest saved artifact |
+| `--clean-results` | Remove the configured artifact directory |
+
+Project options, such as `--with-mpi`, `--no-ibv`, `--build-type`, or a
+project compiler profile, are declared in `config.json` and appear in the
+generated help output.
+
+### What happens during a run
+
+1. THUNDER reads `config.json`.
+2. It recursively discovers every configured directory containing
+   `REGRESSION_INFO`.
+3. It filters the discovered tests by `--mode` and `--test`.
+4. It configures and builds the selected targets.
+5. It runs each test directly or through SLURM.
+6. It invokes the configured check function.
+7. It writes logs, exit codes, check results, and a summary below
+   `regression_results/<timestamp>/`.
+
+Use `--dry-run` first when adding or changing a test. It exposes the exact
+resolved CMake, build, run, and SLURM commands without changing build or test
+state.
