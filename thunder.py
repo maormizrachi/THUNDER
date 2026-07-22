@@ -195,7 +195,8 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
     parser = argparse.ArgumentParser(
         description=str(config.get("description", "THUNDER regression test runner"))
     )
-    parser.add_argument("--config", default=str(config_path), help="Project config.json path")
+    parser.add_argument("--thunder-config", default=str(config_path),
+                        help="THUNDER project config.json path")
     parser.add_argument("--list-tests", action="store_true", help="List discovered tests and exit")
     parser.add_argument("--test", action="append", help="Run only this test; repeatable")
     parser.add_argument("--mode", choices=["serial", "mpi", "all"],
@@ -832,9 +833,9 @@ def list_tests(tests: Iterable[Dict[str, Any]]) -> None:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     bootstrap = argparse.ArgumentParser(add_help=False)
-    bootstrap.add_argument("--config", required=True)
+    bootstrap.add_argument("--thunder-config", required=True)
     bootstrap_args, _ = bootstrap.parse_known_args(argv)
-    config_path = Path(bootstrap_args.config).expanduser().resolve()
+    config_path = Path(bootstrap_args.thunder_config).expanduser().resolve()
     config = load_json(config_path)
     validate_config(config, config_path)
     contexts = load_contexts(config, config_path)
@@ -847,8 +848,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.mode == str(config.get("defaults", {}).get("mode", "all")):
                 args.mode = str(mode_when_true)
     mode_profiles = config.get("mode_profiles", {})
-    if hasattr(args, "profile") and getattr(args, "profile") is None:
-        args.profile = mode_profiles.get(args.mode, "Release")
+    for profile_dest in ("profile", "config"):
+        if hasattr(args, profile_dest) and getattr(args, profile_dest) is None:
+            setattr(args, profile_dest, mode_profiles.get(args.mode, "Release"))
     project_root = resolve_project_root(config, config_path)
     if args.clean_results:
         artifact_root = Path(args.artifact_dir or config.get("artifact_root", "regression_results"))

@@ -36,7 +36,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 exec "${ROOT}/regression_tests/THUNDER/run_all.sh" \
-  --config "${ROOT}/regression_tests/config.json" "$@"
+  --thunder-config "${ROOT}/regression_tests/config.json" "$@"
 ```
 
 ### 2. Configure the project
@@ -188,7 +188,7 @@ The same commands work directly with the package:
 
 ```bash
 ./regression_tests/THUNDER/run_all.sh \
-  --config regression_tests/config.json --list-tests
+  --thunder-config regression_tests/config.json --list-tests
 ```
 
 ### Common options
