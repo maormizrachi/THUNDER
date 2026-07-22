@@ -103,6 +103,7 @@ def replace_placeholders(value: str, placeholders: Dict[str, Any]) -> str:
     result = value
     for key in sorted(placeholders, key=len, reverse=True):
         result = result.replace("{" + key + "}", str(placeholders[key]))
+        result = result.replace("${" + key + "}", str(placeholders[key]))
     return result
 
 
@@ -714,7 +715,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         grouped_binary_root = grouped_binary_roots.get(provider, project_root)
         passed = run_test(config, args, project_root, test, artifact, grouped_binary_root, build)
         results.append((str(test["id"]), passed))
-        print(f"{test['id']}: {'PASS' if passed else 'FAIL'}")
+        status = "DRY-RUN" if args.dry_run else ("PASS" if passed else "FAIL")
+        print(f"{test['id']}: {status}")
     summary = run_root / "summary.txt"
     summary.write_text(
         "\n".join(f"{name}\t{'PASS' if passed else 'FAIL'}" for name, passed in results) + "\n",
