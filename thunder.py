@@ -540,8 +540,12 @@ def per_test_build(config: Dict[str, Any], args: argparse.Namespace, project_roo
 
 
 def build_plan(config: Dict[str, Any], args: argparse.Namespace, project_root: Path,
-               test: Dict[str, Any], build: Dict[str, Any]) -> Tuple[List[str], List[str], Path]:
+               test: Dict[str, Any], build: Dict[str, Any],
+               isolated_job: bool = False) -> Tuple[List[str], List[str], Path]:
     build_directory = (project_root / str(build.get("build_dir", "build_regression"))).resolve()
+    if isolated_job and str(build.get("mode", "grouped")) == "grouped":
+        isolated_id = str(test["id"]).replace("/", "__")
+        build_directory = build_directory / "thunder_jobs" / isolated_id
     binary_template = str(build.get("binary", "{build_dir}/examples/{build_target}"))
     mapping = placeholders(
         project_root, build_directory, test, Path(binary_template), args
@@ -652,7 +656,7 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
     if args.local:
         run_mode = "direct"
     configure_command, build_command, binary = build_plan(
-        config, args, project_root, test, build
+        config, args, project_root, test, build, run_mode == "slurm"
     )
     if args.dry_run:
         for build_step in [configure_command, build_command]:
