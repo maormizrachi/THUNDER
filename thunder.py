@@ -207,6 +207,8 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
     parser.add_argument("--verbose", action="store_true", help="Print commands and subprocess output")
     parser.add_argument("--dry-run", action="store_true", help="Print resolved work without executing")
     parser.add_argument("--recheck", action="store_true", help="Run checks against the latest artifact")
+    parser.add_argument("--clean-results", action="store_true",
+                        help="Delete the configured regression artifact directory")
     parser.add_argument("--local", action="store_true", help="Run SLURM tests directly")
     parser.add_argument("--partition", help="Override the SLURM partition")
     parser.add_argument("--sequential", action="store_true", help="Run tests sequentially")
@@ -564,7 +566,7 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
     test["run_directory"] = run_directory
     if args.local:
         run_mode = "direct"
-    if args.dry_run:
+    if args.dry_run and run_mode != "slurm":
         print(f"run {test['id']}: {command}")
         return True
 
@@ -603,6 +605,8 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
         wrapped = f"export {binary_variable}={shlex.quote(str(binary))}; {command}"
         slurm_command.extend(["--wrap", wrapped])
         print_command("run", slurm_command, args.verbose)
+        if args.dry_run:
+            return True
         result = subprocess.run(slurm_command, cwd=str(project_root), env=environment)
         return_code = result.returncode
     else:
@@ -647,6 +651,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if hasattr(args, "profile") and getattr(args, "profile") is None:
         args.profile = mode_profiles.get(args.mode, "Release")
     project_root = resolve_project_root(config, config_path)
+    if args.clean_results:
+        artifact_root = Path(args.artifact_dir or config.get("artifact_root", "regression_results"))
+        if not artifact_root.is_absolute():
+            artifact_root = project_root / artifact_root
+        if artifact_root.exists():
+            import shutil
+            shutil.rmtree(artifact_root)
+            print(f"Removed {artifact_root}")
+        else:
+            print(f"No results directory to clean ({artifact_root})")
+        return 0
     tests = discover_tests(config, project_root)
 
     if args.list_tests:
