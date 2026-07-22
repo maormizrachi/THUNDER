@@ -1292,8 +1292,12 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
     )
     if memory_tasks_per_node and not has_tasks_per_node_argument:
         run_job_cmd.append(f"--ntasks-per-node={memory_tasks_per_node}")
-        if task_count and not node_count:
-            node_count = (int(task_count) + memory_tasks_per_node - 1) // memory_tasks_per_node
+        if task_count:
+            required_nodes = (int(task_count) + memory_tasks_per_node - 1) // memory_tasks_per_node
+            if node_count:
+                node_count = max(int(node_count), required_nodes)
+            else:
+                node_count = required_nodes
         if "--exclusive" not in extra_slurm_args:
             run_job_cmd.append("--exclusive")
     if node_count:
