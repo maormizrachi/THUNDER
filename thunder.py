@@ -655,6 +655,42 @@ def run_check(config: Dict[str, Any], test: Dict[str, Any], artifact: Path,
     return result.returncode == 0, message or f"check exit code {result.returncode}"
 
 
+def submit_and_wait(slurm_command: List[str], cwd: Path, env: Dict[str, str],
+                    test_id: str) -> int:
+    submit_cmd = [arg for arg in slurm_command if arg != "--wait"]
+    result = subprocess.run(submit_cmd, cwd=str(cwd), env=env,
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        return result.returncode
+    job_id = ""
+    for word in result.stdout.strip().split():
+        if word.isdigit():
+            job_id = word
+            break
+    if not job_id:
+        return 1
+    shown_running = False
+    while True:
+        time.sleep(3)
+        state_result = subprocess.run(
+            ["squeue", "-j", job_id, "-h", "-o", "%T"],
+            capture_output=True, text=True
+        )
+        state = state_result.stdout.strip()
+        if not state or state in ("COMPLETED", "FAILED", "CANCELLED", "TIMEOUT",
+                                  "NODE_FAIL", "PREEMPTED", "OUT_OF_MEMORY"):
+            break
+        if state == "RUNNING" and not shown_running:
+            print_status(test_id, "Running...")
+            shown_running = True
+    exit_result = subprocess.run(
+        ["sacct", "-j", job_id, "--format=ExitCode", "-n", "-P", "--noconvert"],
+        capture_output=True, text=True
+    )
+    exit_line = exit_result.stdout.strip().splitlines()[0] if exit_result.stdout.strip() else "0:0"
+    return int(exit_line.split(":")[0])
+
+
 def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Path,
              test: Dict[str, Any], artifact: Path, grouped_binary_root: Path,
              build: Dict[str, Any]) -> bool:
@@ -817,9 +853,8 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
             print(f"  {test['id']}: sbatch --wait ...")
             return True
         print_status(str(test["id"]), "Waiting...")
-        result = subprocess.run(slurm_command, cwd=str(project_root), env=environment,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return_code = result.returncode
+        return_code = submit_and_wait(slurm_command, project_root, environment,
+                                      str(test["id"]))
     else:
         print_status(str(test["id"]), "Running...")
         print_command("run", ["bash", "-lc", command], args.verbose)
