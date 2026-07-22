@@ -213,7 +213,10 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
                         help="Delete the configured regression artifact directory")
     parser.add_argument("--local", action="store_true", help="Run SLURM tests directly")
     parser.add_argument("--partition", help="Override the SLURM partition")
-    parser.add_argument("--sequential", action="store_true", help="Run tests sequentially")
+    parser.add_argument("--sequential", action="store_true", help="Run tests sequentially (alias for --no-concurrent)")
+    parser.add_argument("--no-concurrent", action="store_true", help="Run tests sequentially")
+    parser.add_argument("--concurrent", type=int, default=0, metavar="N",
+                        help="Max concurrent tests (0=unlimited, default)")
     add_config_options(parser, config)
     return parser
 
@@ -981,6 +984,7 @@ def format_result(test_id: str, passed: bool, artifact: Optional[Path] = None,
 def execute_selected_tests(config: Dict[str, Any], args: argparse.Namespace,
                            project_root: Path, selected: List[Dict[str, Any]],
                            run_root: Path) -> List[Tuple[str, bool]]:
+    """Sequential execution (used with --no-concurrent)."""
     run_root.mkdir(parents=True, exist_ok=True)
     results: List[Tuple[str, bool]] = []
     total = len(selected)
@@ -999,6 +1003,461 @@ def execute_selected_tests(config: Dict[str, Any], args: argparse.Namespace,
         print(f"\r\033[K{format_result(str(test['id']), passed, artifact, args.dry_run)}")
     (run_root / "summary.txt").write_text(
         "\n".join(f"{name}\t{'PASS' if passed else 'FAIL'}" for name, passed in results) + "\n",
+        encoding="utf-8",
+    )
+    return results
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Concurrent execution with live dashboard
+# ═══════════════════════════════════════════════════════════════════════════════
+
+STATUS_PENDING = "pending"
+STATUS_QUEUED = "queued"
+STATUS_BUILDING = "building"
+STATUS_WAIT_RUN = "wait_run"
+STATUS_RUNNING = "running"
+STATUS_CHECKING = "checking"
+STATUS_PASS = "pass"
+STATUS_FAIL = "fail"
+STATUS_SUBMIT_ERR = "submit_error"
+
+TERMINAL_STATES = {STATUS_PASS, STATUS_FAIL, STATUS_SUBMIT_ERR}
+
+
+def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
+                           project_root: Path, test: Dict[str, Any],
+                           artifact: Path, build: Dict[str, Any]
+                           ) -> Optional[Tuple[List[str], List[str], Path, Path, Path]]:
+    """Prepare build and run sbatch commands for a test. Returns None on error."""
+    info = test["info"]
+    run = provider_config(config, test, "run", config.get("run", {}))
+    configure_command, build_command, binary = build_plan(
+        config, args, project_root, test, build, True
+    )
+    run_command = metadata_value(info, "RUN_COMMAND", args.mode)
+    if run_command is None:
+        run_command = run.get("default_command", "{binary}")
+    build_directory = (project_root / str(build.get("build_dir", "build_regression"))).resolve()
+    mapping = placeholders(project_root, build_directory, test, binary, args)
+    command = shell_command(run_command, mapping)
+    run_arguments = metadata_value(info, "RUN_ARGS", args.mode)
+    if run_arguments:
+        command += " " + " ".join(shlex.quote(item) for item in as_list(run_arguments))
+
+    binary_environment = run.get("binary_environment", "THUNDER_BIN")
+    if isinstance(binary_environment, dict):
+        binary_variable = str(binary_environment.get(test.get("provider"), "THUNDER_BIN"))
+    else:
+        binary_variable = str(binary_environment)
+
+    environment = os.environ.copy()
+    environment[binary_variable] = str(binary)
+    environment["THUNDER_BIN"] = str(binary)
+    environment["RICH_BIN"] = str(binary)
+    environment["STORM_BIN"] = str(binary)
+    environment["THUNDER_TEST_ID"] = str(test["id"])
+    environment["THUNDER_TEST_DIR"] = str(test["directory"])
+    task_count = metadata_value(
+        info, "SLURM_NTASKS", args.mode,
+        metadata_value(info, "MPI_NP", args.mode, run.get("tasks")),
+    )
+    if task_count:
+        environment["SLURM_NTASKS"] = str(task_count)
+        environment["MPI_NP"] = str(task_count)
+    for key, value in config.get("environment", {}).items():
+        environment[str(key)] = replace_placeholders(str(value), mapping)
+
+    stdout_path = artifact / "run.stdout.log"
+    stderr_path = artifact / "run.stderr.log"
+    timeout_value = float(metadata_value(info, "TIMEOUT", args.mode, run.get("timeout", 3600)))
+    run_directory = test["directory"]
+    if info.get("RUN_DIR_REL"):
+        run_directory = (project_root / str(info["RUN_DIR_REL"])).resolve()
+    if not run_directory.is_dir():
+        (artifact / "run_detail.txt").write_text(
+            f"Run directory not found: {run_directory}\n", encoding="utf-8"
+        )
+        return None
+
+    sanitized_id = str(test["id"]).replace("/", "_")
+    partition_args: List[str] = []
+    if args.partition:
+        partition_args.append(f"--partition={args.partition}")
+    else:
+        partition = metadata_value(info, "SLURM_PARTITION", args.mode)
+        if partition:
+            partition_args.append(f"--partition={partition}")
+
+    build_stdout = artifact / "build.stdout.log"
+    build_stderr = artifact / "build.stderr.log"
+    build_steps = [
+        f"if ! {command_text(build_step)} >>{shlex.quote(str(build_stdout))} "
+        f"2>>{shlex.quote(str(build_stderr))}; then "
+        f"echo 1 >{shlex.quote(str(artifact / 'build_status.txt'))}; exit 1; fi"
+        for build_step in [configure_command, build_command]
+        if build_step
+    ]
+    export_lines = [
+        f"export {binary_variable}={shlex.quote(str(binary))}",
+        f"export THUNDER_BIN={shlex.quote(str(binary))}",
+        f"export RICH_BIN={shlex.quote(str(binary))}",
+        f"export STORM_BIN={shlex.quote(str(binary))}",
+    ]
+    for key, value in environment.items():
+        if key in config.get("environment", {}) or key in {"SLURM_NTASKS", "MPI_NP"}:
+            export_lines.append(f"export {key}={shlex.quote(str(value))}")
+
+    build_wrapped = "; ".join([
+        "set -euo pipefail",
+        f"cd {shlex.quote(str(project_root))}",
+        *export_lines,
+        *build_steps,
+        f"echo 0 >{shlex.quote(str(artifact / 'build_status.txt'))}",
+    ])
+    build_job_cmd = [
+        "sbatch",
+        f"--job-name=thunder_build_{sanitized_id}",
+        f"--chdir={project_root}",
+        f"--output={build_stdout}",
+        f"--error={build_stderr}",
+        "--exclusive",
+        "--time=01:00:00",
+        *partition_args,
+        "--wrap", build_wrapped,
+    ]
+
+    extra_slurm_args = [
+        replace_placeholders(
+            item,
+            {
+                "MPI_NP": metadata_value(info, "MPI_NP", args.mode,
+                                         metadata_value(info, "SLURM_NTASKS", args.mode, "")),
+                "SLURM_NTASKS": metadata_value(
+                    info, "SLURM_NTASKS", args.mode,
+                    metadata_value(info, "MPI_NP", args.mode, ""),
+                ),
+            },
+        )
+        for item in as_list(metadata_value(info, "SBATCH_ARGS", args.mode, ""))
+    ]
+    has_ntasks_argument = any(
+        item in {"-n", "--ntasks"} or item.startswith("--ntasks=")
+        for item in extra_slurm_args
+    )
+    task_count = metadata_value(
+        info, "SLURM_NTASKS", args.mode,
+        metadata_value(info, "MPI_NP", args.mode, run.get("tasks")),
+    )
+    run_job_cmd = [
+        "sbatch",
+        f"--job-name=thunder_run_{sanitized_id}",
+        f"--chdir={run_directory}",
+        f"--output={stdout_path}",
+        f"--error={stderr_path}",
+        f"--time={format_slurm_time(timeout_value)}",
+        *partition_args,
+    ]
+    if task_count and not has_ntasks_argument:
+        run_job_cmd.append(f"--ntasks={task_count}")
+    elif not has_ntasks_argument:
+        run_job_cmd.append("--ntasks=1")
+    node_count = metadata_value(info, "SLURM_NODES", args.mode)
+    if node_count:
+        run_job_cmd.append(f"--nodes={node_count}")
+    memory_per_cpu = metadata_value(info, "SLURM_MEM_PER_CPU", args.mode)
+    if memory_per_cpu:
+        run_job_cmd.append(f"--mem-per-cpu={memory_per_cpu}")
+    if as_bool(metadata_value(info, "EXCLUSIVE", args.mode, False)):
+        run_job_cmd.append("--exclusive")
+    run_job_cmd.extend(extra_slurm_args)
+
+    run_steps = [
+        "set -euo pipefail",
+        f"cd {shlex.quote(str(project_root))}",
+        *export_lines,
+        f"test -x {shlex.quote(str(binary))}",
+        f"cd {shlex.quote(str(run_directory))}",
+        "set +e",
+        f"{command} >{shlex.quote(str(stdout_path))} 2>{shlex.quote(str(stderr_path))}",
+        "rc=$?",
+        f"echo \"$rc\" >{shlex.quote(str(artifact / 'run_exit_code.txt'))}",
+        f"echo \"$(date +%s)\" >{shlex.quote(str(artifact / 'run_end_epoch.txt'))}",
+        "set -e",
+        "exit \"$rc\"",
+    ]
+    run_wrapped = "; ".join(run_steps)
+    run_job_cmd.extend(["--wrap", run_wrapped])
+
+    test["_environment"] = environment
+    test["_build_stderr"] = str(build_stderr)
+    test["_stdout_path"] = str(stdout_path)
+    return build_job_cmd, run_job_cmd, binary, build_stderr, stdout_path
+
+
+def submit_test_jobs(config: Dict[str, Any], args: argparse.Namespace,
+                     project_root: Path, test: Dict[str, Any],
+                     artifact: Path, build: Dict[str, Any]
+                     ) -> Tuple[str, str, str]:
+    """Submit build + run jobs for a test. Returns (build_job_id, run_job_id, error)."""
+    result = prepare_slurm_commands(config, args, project_root, test, artifact, build)
+    if result is None:
+        return "", "", "preparation failed"
+    build_job_cmd, run_job_cmd, binary, build_stderr, stdout_path = result
+    env = test.get("_environment", os.environ.copy())
+
+    rc, build_job_id = sbatch_submit(build_job_cmd, project_root, env)
+    if rc != 0 or not build_job_id:
+        (artifact / "build_status.txt").write_text("1\n", encoding="utf-8")
+        return "", "", "build submission failed"
+
+    run_job_cmd.insert(1, f"--dependency=afterok:{build_job_id}")
+    rc, run_job_id = sbatch_submit(run_job_cmd, project_root, env)
+    if rc != 0 or not run_job_id:
+        return build_job_id, "", "run submission failed"
+
+    (artifact / "run_start_epoch.txt").write_text(f"{int(time.time())}\n", encoding="utf-8")
+    return build_job_id, run_job_id, ""
+
+
+def poll_job_states(jobs: List[Dict[str, Any]]) -> None:
+    """Poll all SLURM jobs in a single squeue call and update statuses."""
+    all_ids = []
+    for job in jobs:
+        if job["status"] in TERMINAL_STATES:
+            continue
+        if job.get("build_job_id"):
+            all_ids.append(job["build_job_id"])
+        if job.get("run_job_id"):
+            all_ids.append(job["run_job_id"])
+    if not all_ids:
+        return
+    result = subprocess.run(
+        ["squeue", "-j", ",".join(all_ids), "-h", "-o", "%i %T"],
+        capture_output=True, text=True
+    )
+    states: Dict[str, str] = {}
+    for line in result.stdout.strip().splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            states[parts[0]] = parts[1]
+
+    for job in jobs:
+        if job["status"] in TERMINAL_STATES:
+            continue
+        build_id = job.get("build_job_id", "")
+        run_id = job.get("run_job_id", "")
+        build_state = states.get(build_id, "")
+        run_state = states.get(run_id, "")
+
+        if build_id and build_state == "PENDING":
+            job["status"] = STATUS_QUEUED
+        elif build_id and build_state == "RUNNING":
+            job["status"] = STATUS_BUILDING
+        elif build_id and build_state in ("FAILED", "CANCELLED", "TIMEOUT",
+                                          "NODE_FAIL", "OUT_OF_MEMORY"):
+            job["status"] = STATUS_FAIL
+            continue
+        elif build_id and not build_state:
+            build_status_file = job["artifact"] / "build_status.txt"
+            if build_status_file.exists():
+                if build_status_file.read_text(encoding="utf-8").strip() != "0":
+                    job["status"] = STATUS_FAIL
+                    continue
+            if run_id and run_state == "PENDING":
+                job["status"] = STATUS_WAIT_RUN
+            elif run_id and run_state == "RUNNING":
+                job["status"] = STATUS_RUNNING
+            elif run_id and run_state in ("FAILED", "CANCELLED", "TIMEOUT",
+                                          "NODE_FAIL", "OUT_OF_MEMORY"):
+                job["status"] = STATUS_FAIL
+            elif run_id and not run_state and job["status"] in (
+                    STATUS_BUILDING, STATUS_WAIT_RUN, STATUS_RUNNING):
+                job["status"] = STATUS_CHECKING
+
+
+def format_elapsed(seconds: float) -> str:
+    """Format elapsed time as Xm Ys."""
+    if seconds < 0:
+        return "--"
+    minutes = int(seconds) // 60
+    secs = int(seconds) % 60
+    if minutes > 0:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def status_display(status: str) -> str:
+    """Return colored status string for dashboard."""
+    if status == STATUS_PENDING:
+        return "\033[2mPending\033[0m"
+    if status == STATUS_QUEUED:
+        return "\033[33mQueued\033[0m"
+    if status == STATUS_BUILDING:
+        return "\033[36mBuilding\033[0m"
+    if status == STATUS_WAIT_RUN:
+        return "\033[33mWaiting (run)\033[0m"
+    if status == STATUS_RUNNING:
+        return "\033[34mRunning\033[0m"
+    if status == STATUS_CHECKING:
+        return "\033[35mChecking\033[0m"
+    if status == STATUS_PASS:
+        return "\033[32m✓ PASS\033[0m"
+    if status == STATUS_FAIL:
+        return "\033[31m✗ FAIL\033[0m"
+    if status == STATUS_SUBMIT_ERR:
+        return "\033[31m✗ SUBMIT ERROR\033[0m"
+    return status
+
+
+def draw_dashboard(jobs: List[Dict[str, Any]], first_draw: bool = False) -> int:
+    """Draw/redraw the live dashboard. Returns number of lines drawn."""
+    col_test = 36
+    col_status = 22
+    col_time = 10
+    total_lines = len(jobs) + 4
+
+    if not first_draw:
+        sys.stdout.write(f"\033[{total_lines}A")
+
+    header = f"  {'Test':<{col_test}} {'Status':<{col_status}} {'Elapsed':<{col_time}}"
+    separator = f"  {'─' * col_test} {'─' * col_status} {'─' * col_time}"
+    sys.stdout.write(f"\033[K{header}\n")
+    sys.stdout.write(f"\033[K{separator}\n")
+
+    for job in jobs:
+        test_id = str(job["test"]["id"])
+        if len(test_id) > col_test:
+            test_id = test_id[:col_test - 2] + ".."
+        elapsed = format_elapsed(time.time() - job["start_time"])
+        status_str = status_display(job["status"])
+        sys.stdout.write(f"\033[K  {test_id:<{col_test}} {status_str:<{col_status + 9}} {elapsed}\n")
+
+    pass_count = sum(1 for j in jobs if j["status"] == STATUS_PASS)
+    fail_count = sum(1 for j in jobs if j["status"] in (STATUS_FAIL, STATUS_SUBMIT_ERR))
+    active_count = len(jobs) - pass_count - fail_count
+    footer = f"  \033[32m{pass_count} passed\033[0m"
+    if fail_count:
+        footer += f", \033[31m{fail_count} failed\033[0m"
+    if active_count:
+        footer += f", {active_count} active"
+    sys.stdout.write(f"\033[K{footer}\n")
+    sys.stdout.flush()
+    return total_lines
+
+
+def run_checks_for_jobs(jobs: List[Dict[str, Any]], config: Dict[str, Any],
+                        args: argparse.Namespace) -> None:
+    """Run checks for all completed jobs and set final status."""
+    for job in jobs:
+        if job["status"] != STATUS_CHECKING:
+            continue
+        test = job["test"]
+        artifact = job["artifact"]
+        test_config = test["config"]
+        project_root = test["project_root"]
+
+        run_exit_file = artifact / "run_exit_code.txt"
+        if run_exit_file.exists():
+            rc = run_exit_file.read_text(encoding="utf-8").strip()
+            if rc != "0":
+                job["status"] = STATUS_FAIL
+                continue
+
+        passed, message = run_check(test_config, test, artifact, project_root, args)
+        (artifact / "check_result.txt").write_text(
+            f"{'PASS' if passed else 'FAIL'}\t{message}\n", encoding="utf-8"
+        )
+        job["status"] = STATUS_PASS if passed else STATUS_FAIL
+
+
+def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
+                             project_root: Path, selected: List[Dict[str, Any]],
+                             run_root: Path, max_concurrent: int = 0
+                             ) -> List[Tuple[str, bool]]:
+    """Submit all tests concurrently and display a live dashboard."""
+    run_root.mkdir(parents=True, exist_ok=True)
+    jobs: List[Dict[str, Any]] = []
+
+    for test in selected:
+        artifact = run_root / str(test["id"])
+        artifact.mkdir(parents=True, exist_ok=True)
+        jobs.append({
+            "test": test,
+            "artifact": artifact,
+            "build_job_id": "",
+            "run_job_id": "",
+            "status": STATUS_PENDING,
+            "start_time": time.time(),
+        })
+
+    # Submit jobs (respecting concurrency limit)
+    submitted_count = 0
+    for job in jobs:
+        if max_concurrent > 0 and submitted_count >= max_concurrent:
+            break
+        test = job["test"]
+        test_config = test["config"]
+        test_root = test["project_root"]
+        build = provider_config(test_config, test, "build", test_config.get("build", {}))
+        build_id, run_id, error = submit_test_jobs(
+            test_config, args, test_root, test, job["artifact"], build
+        )
+        if error:
+            job["status"] = STATUS_SUBMIT_ERR
+        else:
+            job["build_job_id"] = build_id
+            job["run_job_id"] = run_id
+            job["status"] = STATUS_QUEUED
+            job["start_time"] = time.time()
+        submitted_count += 1
+
+    # Initial dashboard draw
+    draw_dashboard(jobs, first_draw=True)
+
+    # Poll loop
+    while True:
+        time.sleep(3)
+        poll_job_states(jobs)
+        run_checks_for_jobs(jobs, config, args)
+
+        # Submit more jobs if throttled
+        if max_concurrent > 0:
+            active = sum(1 for j in jobs if j["status"] not in TERMINAL_STATES
+                         and j["status"] != STATUS_PENDING)
+            for job in jobs:
+                if active >= max_concurrent:
+                    break
+                if job["status"] != STATUS_PENDING:
+                    continue
+                test = job["test"]
+                test_config = test["config"]
+                test_root = test["project_root"]
+                build = provider_config(test_config, test, "build", test_config.get("build", {}))
+                build_id, run_id, error = submit_test_jobs(
+                    test_config, args, test_root, test, job["artifact"], build
+                )
+                if error:
+                    job["status"] = STATUS_SUBMIT_ERR
+                else:
+                    job["build_job_id"] = build_id
+                    job["run_job_id"] = run_id
+                    job["status"] = STATUS_QUEUED
+                    job["start_time"] = time.time()
+                active += 1
+
+        draw_dashboard(jobs)
+
+        if all(j["status"] in TERMINAL_STATES for j in jobs):
+            break
+
+    # Write summary
+    results: List[Tuple[str, bool]] = []
+    for job in jobs:
+        passed = job["status"] == STATUS_PASS
+        results.append((str(job["test"]["id"]), passed))
+    (run_root / "summary.txt").write_text(
+        "\n".join(f"{name}\t{'PASS' if p else 'FAIL'}" for name, p in results) + "\n",
         encoding="utf-8",
     )
     return results
@@ -1081,6 +1540,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_root = artifact_root / time.strftime("%Y%m%d_%H%M%S")
     phase_results: List[Tuple[str, bool]] = []
     phases = ["serial", "mpi"] if args.mode == "serial_then_mpi" else [args.mode]
+    use_sequential = args.no_concurrent or args.sequential or args.local or args.dry_run
     for phase in phases:
         args.mode = phase
         for profile_dest in ("profile", "config"):
@@ -1098,12 +1558,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif not args.dry_run:
             print(f"\n  THUNDER: Running {len(selected)} tests (mode={phase})\n")
         phase_root = run_root / phase if len(phases) > 1 else run_root
-        phase_results.extend(
-            (f"{phase}/{name}" if len(phases) > 1 else name, passed)
-            for name, passed in execute_selected_tests(
-                config, args, project_root, selected, phase_root
+        if use_sequential:
+            phase_results.extend(
+                (f"{phase}/{name}" if len(phases) > 1 else name, passed)
+                for name, passed in execute_selected_tests(
+                    config, args, project_root, selected, phase_root
+                )
             )
-        )
+        else:
+            phase_results.extend(
+                (f"{phase}/{name}" if len(phases) > 1 else name, passed)
+                for name, passed in execute_concurrent_tests(
+                    config, args, project_root, selected, phase_root,
+                    max_concurrent=args.concurrent
+                )
+            )
     if not phase_results:
         raise ThunderError("No tests selected")
     run_root.mkdir(parents=True, exist_ok=True)
