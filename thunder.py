@@ -887,7 +887,7 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
             return True
 
         # Submit build job
-        print_status(str(test["id"]), "Building...")
+        print_status(str(test["id"]), "Waiting (build)...")
         rc, build_job_id = sbatch_submit(build_job_cmd, project_root, environment)
         if rc != 0 or not build_job_id:
             (artifact / "build_status.txt").write_text("1\n", encoding="utf-8")
