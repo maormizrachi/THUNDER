@@ -655,20 +655,22 @@ def run_check(config: Dict[str, Any], test: Dict[str, Any], artifact: Path,
     return result.returncode == 0, message or f"check exit code {result.returncode}"
 
 
-def submit_and_wait(slurm_command: List[str], cwd: Path, env: Dict[str, str],
-                    test_id: str) -> int:
-    submit_cmd = [arg for arg in slurm_command if arg != "--wait"]
-    result = subprocess.run(submit_cmd, cwd=str(cwd), env=env,
+def sbatch_submit(command: List[str], cwd: Path, env: Dict[str, str]) -> Tuple[int, str]:
+    """Submit an sbatch command and return (returncode, job_id)."""
+    result = subprocess.run(command, cwd=str(cwd), env=env,
                             capture_output=True, text=True)
     if result.returncode != 0:
-        return result.returncode
+        return result.returncode, ""
     job_id = ""
     for word in result.stdout.strip().split():
         if word.isdigit():
             job_id = word
             break
-    if not job_id:
-        return 1
+    return (0, job_id) if job_id else (1, "")
+
+
+def wait_for_job(job_id: str, test_id: str, status_label: str) -> int:
+    """Poll a SLURM job until it finishes. Returns exit code."""
     shown_running = False
     while True:
         time.sleep(3)
@@ -681,7 +683,7 @@ def submit_and_wait(slurm_command: List[str], cwd: Path, env: Dict[str, str],
                                   "NODE_FAIL", "PREEMPTED", "OUT_OF_MEMORY"):
             break
         if state == "RUNNING" and not shown_running:
-            print_status(test_id, "Running...")
+            print_status(test_id, f"{status_label}...")
             shown_running = True
     exit_result = subprocess.run(
         ["sacct", "-j", job_id, "--format=ExitCode", "-n", "-P", "--noconvert"],
@@ -767,16 +769,55 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
         return True
 
     if run_mode == "slurm":
-        slurm_command = ["sbatch", "--wait", f"--time={format_slurm_time(timeout_value)}",
-                         f"--job-name=thunder_{str(test['id']).replace('/', '_')}",
-                         f"--chdir={run_directory}", f"--output={stdout_path}",
-                         f"--error={stderr_path}"]
+        sanitized_id = str(test["id"]).replace("/", "_")
+        partition_args: List[str] = []
         if args.partition:
-            slurm_command.append(f"--partition={args.partition}")
+            partition_args.append(f"--partition={args.partition}")
         else:
             partition = metadata_value(info, "SLURM_PARTITION", args.mode)
             if partition:
-                slurm_command.append(f"--partition={partition}")
+                partition_args.append(f"--partition={partition}")
+
+        build_stdout = artifact / "build.stdout.log"
+        build_stderr = artifact / "build.stderr.log"
+        build_steps = [
+            f"if ! {command_text(build_step)} >>{shlex.quote(str(build_stdout))} "
+            f"2>>{shlex.quote(str(build_stderr))}; then "
+            f"echo 1 >{shlex.quote(str(artifact / 'build_status.txt'))}; exit 1; fi"
+            for build_step in [configure_command, build_command]
+            if build_step
+        ]
+        export_lines = [
+            f"export {binary_variable}={shlex.quote(str(binary))}",
+            f"export THUNDER_BIN={shlex.quote(str(binary))}",
+            f"export RICH_BIN={shlex.quote(str(binary))}",
+            f"export STORM_BIN={shlex.quote(str(binary))}",
+        ]
+        for key, value in environment.items():
+            if key in config.get("environment", {}) or key in {"SLURM_NTASKS", "MPI_NP"}:
+                export_lines.append(f"export {key}={shlex.quote(str(value))}")
+
+        # --- Build job: exclusive, full node for parallel compilation ---
+        build_wrapped = "; ".join([
+            "set -euo pipefail",
+            f"cd {shlex.quote(str(project_root))}",
+            *export_lines,
+            *build_steps,
+            f"echo 0 >{shlex.quote(str(artifact / 'build_status.txt'))}",
+        ])
+        build_job_cmd = [
+            "sbatch",
+            f"--job-name=thunder_build_{sanitized_id}",
+            f"--chdir={project_root}",
+            f"--output={build_stdout}",
+            f"--error={build_stderr}",
+            "--exclusive",
+            "--time=01:00:00",
+            *partition_args,
+            "--wrap", build_wrapped,
+        ]
+
+        # --- Run job: minimal resources, depends on build ---
         extra_slurm_args = [
             replace_placeholders(
                 item,
@@ -799,38 +840,34 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
             info, "SLURM_NTASKS", args.mode,
             metadata_value(info, "MPI_NP", args.mode, run.get("tasks")),
         )
+        run_job_cmd = [
+            "sbatch",
+            f"--job-name=thunder_run_{sanitized_id}",
+            f"--chdir={run_directory}",
+            f"--output={stdout_path}",
+            f"--error={stderr_path}",
+            f"--time={format_slurm_time(timeout_value)}",
+            *partition_args,
+        ]
         if task_count and not has_ntasks_argument:
-            slurm_command.append(f"--ntasks={task_count}")
+            run_job_cmd.append(f"--ntasks={task_count}")
+        elif not has_ntasks_argument:
+            run_job_cmd.append("--ntasks=1")
         node_count = metadata_value(info, "SLURM_NODES", args.mode)
         if node_count:
-            slurm_command.append(f"--nodes={node_count}")
+            run_job_cmd.append(f"--nodes={node_count}")
         memory_per_cpu = metadata_value(info, "SLURM_MEM_PER_CPU", args.mode)
         if memory_per_cpu:
-            slurm_command.append(f"--mem-per-cpu={memory_per_cpu}")
-        if as_bool(metadata_value(info, "SLURM_EXCLUSIVE", args.mode, False)):
-            slurm_command.append("--exclusive")
-        slurm_command.extend(extra_slurm_args)
-        build_stdout = artifact / "build.stdout.log"
-        build_stderr = artifact / "build.stderr.log"
-        build_steps = [
-            f"if ! {command_text(build_step)} >>{shlex.quote(str(build_stdout))} "
-            f"2>>{shlex.quote(str(build_stderr))}; then "
-            f"echo 1 >{shlex.quote(str(artifact / 'build_status.txt'))}; exit 1; fi"
-            for build_step in [configure_command, build_command]
-            if build_step
-        ]
-        export_lines = [
-            f"export {binary_variable}={shlex.quote(str(binary))}",
-            f"export THUNDER_BIN={shlex.quote(str(binary))}",
-            f"export RICH_BIN={shlex.quote(str(binary))}",
-            f"export STORM_BIN={shlex.quote(str(binary))}",
-        ]
-        for key, value in environment.items():
-            if key in config.get("environment", {}) or key in {"SLURM_NTASKS", "MPI_NP"}:
-                export_lines.append(f"export {key}={shlex.quote(str(value))}")
+            run_job_cmd.append(f"--mem-per-cpu={memory_per_cpu}")
+        if as_bool(metadata_value(info, "EXCLUSIVE", args.mode, False)):
+            run_job_cmd.append("--exclusive")
+        run_job_cmd.extend(extra_slurm_args)
+
         run_steps = [
+            "set -euo pipefail",
+            f"cd {shlex.quote(str(project_root))}",
+            *export_lines,
             f"test -x {shlex.quote(str(binary))}",
-            f"echo 0 >{shlex.quote(str(artifact / 'build_status.txt'))}",
             f"cd {shlex.quote(str(run_directory))}",
             "set +e",
             f"{command} >{shlex.quote(str(stdout_path))} 2>{shlex.quote(str(stderr_path))}",
@@ -840,21 +877,37 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
             "set -e",
             "exit \"$rc\"",
         ]
-        wrapped = "; ".join([
-            "set -euo pipefail",
-            f"cd {shlex.quote(str(project_root))}",
-            *export_lines,
-            *build_steps,
-            *run_steps,
-        ])
-        slurm_command.extend(["--wrap", wrapped])
-        print_command("slurm", slurm_command, args.verbose)
+        run_wrapped = "; ".join(run_steps)
+        run_job_cmd.extend(["--wrap", run_wrapped])
+
+        print_command("build-job", build_job_cmd, args.verbose)
+        print_command("run-job", run_job_cmd, args.verbose)
         if args.dry_run:
-            print(f"  {test['id']}: sbatch --wait ...")
+            print(f"  {test['id']}: sbatch build (exclusive) → sbatch run (dependency)")
             return True
-        print_status(str(test["id"]), "Waiting...")
-        return_code = submit_and_wait(slurm_command, project_root, environment,
-                                      str(test["id"]))
+
+        # Submit build job
+        print_status(str(test["id"]), "Building...")
+        rc, build_job_id = sbatch_submit(build_job_cmd, project_root, environment)
+        if rc != 0 or not build_job_id:
+            (artifact / "build_status.txt").write_text("1\n", encoding="utf-8")
+            return False
+
+        # Wait for build
+        build_rc = wait_for_job(build_job_id, str(test["id"]), "Building")
+        if build_rc != 0:
+            (artifact / "build_status.txt").write_text("1\n", encoding="utf-8")
+            return False
+
+        # Submit run job with dependency on build
+        run_job_cmd.insert(1, f"--dependency=afterok:{build_job_id}")
+        print_status(str(test["id"]), "Waiting (run)...")
+        rc, run_job_id = sbatch_submit(run_job_cmd, project_root, environment)
+        if rc != 0 or not run_job_id:
+            return False
+
+        # Wait for run
+        return_code = wait_for_job(run_job_id, str(test["id"]), "Running")
     else:
         print_status(str(test["id"]), "Running...")
         print_command("run", ["bash", "-lc", command], args.verbose)
