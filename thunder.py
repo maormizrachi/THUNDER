@@ -1030,6 +1030,13 @@ STATUS_SUBMIT_ERR = "submit_error"
 TERMINAL_STATES = {STATUS_PASS, STATUS_FAIL, STATUS_SUBMIT_ERR}
 
 
+def set_job_status(job: Dict[str, Any], status: str) -> None:
+    """Set job status. Records end_time when entering a terminal state."""
+    job["status"] = status
+    if status in TERMINAL_STATES and "end_time" not in job:
+        job["end_time"] = time.time()
+
+
 def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
                            project_root: Path, test: Dict[str, Any],
                            artifact: Path, build: Dict[str, Any]
@@ -1262,13 +1269,13 @@ def poll_job_states(jobs: List[Dict[str, Any]]) -> None:
             job["status"] = STATUS_BUILDING
         elif build_id and build_state in ("FAILED", "CANCELLED", "TIMEOUT",
                                           "NODE_FAIL", "OUT_OF_MEMORY"):
-            job["status"] = STATUS_FAIL
+            set_job_status(job, STATUS_FAIL)
             continue
         elif build_id and not build_state:
             build_status_file = job["artifact"] / "build_status.txt"
             if build_status_file.exists():
                 if build_status_file.read_text(encoding="utf-8").strip() != "0":
-                    job["status"] = STATUS_FAIL
+                    set_job_status(job, STATUS_FAIL)
                     continue
             if run_id and run_state == "PENDING":
                 job["status"] = STATUS_WAIT_RUN
@@ -1276,7 +1283,7 @@ def poll_job_states(jobs: List[Dict[str, Any]]) -> None:
                 job["status"] = STATUS_RUNNING
             elif run_id and run_state in ("FAILED", "CANCELLED", "TIMEOUT",
                                           "NODE_FAIL", "OUT_OF_MEMORY"):
-                job["status"] = STATUS_FAIL
+                set_job_status(job, STATUS_FAIL)
             elif run_id and not run_state and job["status"] in (
                     STATUS_BUILDING, STATUS_WAIT_RUN, STATUS_RUNNING):
                 job["status"] = STATUS_CHECKING
@@ -1316,18 +1323,33 @@ def status_display(status: str) -> str:
     return status
 
 
+def job_log_path(job: Dict[str, Any]) -> str:
+    """Return the relevant log path for a failed job."""
+    artifact = job["artifact"]
+    build_status = artifact / "build_status.txt"
+    if build_status.exists() and build_status.read_text(encoding="utf-8").strip() != "0":
+        return str(artifact / "build.stderr.log")
+    run_exit = artifact / "run_exit_code.txt"
+    if run_exit.exists() and run_exit.read_text(encoding="utf-8").strip() != "0":
+        return str(artifact / "run.stderr.log")
+    detail = artifact / "run_detail.txt"
+    if detail.exists():
+        return str(detail)
+    return str(artifact)
+
+
 def draw_dashboard(jobs: List[Dict[str, Any]], first_draw: bool = False) -> int:
     """Draw/redraw the live dashboard. Returns number of lines drawn."""
-    col_test = 36
-    col_status = 22
-    col_time = 10
-    total_lines = len(jobs) + 4
+    col_test = 30
+    col_status = 18
+    col_time = 9
+    total_lines = len(jobs) + 3
 
     if not first_draw:
         sys.stdout.write(f"\033[{total_lines}A")
 
-    header = f"  {'Test':<{col_test}} {'Status':<{col_status}} {'Elapsed':<{col_time}}"
-    separator = f"  {'─' * col_test} {'─' * col_status} {'─' * col_time}"
+    header = f"  {'Test':<{col_test}} {'Status':<{col_status}} {'Time':<{col_time}} Log"
+    separator = f"  {'─' * col_test} {'─' * col_status} {'─' * col_time} {'─' * 20}"
     sys.stdout.write(f"\033[K{header}\n")
     sys.stdout.write(f"\033[K{separator}\n")
 
@@ -1335,18 +1357,21 @@ def draw_dashboard(jobs: List[Dict[str, Any]], first_draw: bool = False) -> int:
         test_id = str(job["test"]["id"])
         if len(test_id) > col_test:
             test_id = test_id[:col_test - 2] + ".."
-        elapsed = format_elapsed(time.time() - job["start_time"])
+        end_time = job.get("end_time")
+        if end_time:
+            elapsed = format_elapsed(end_time - job["start_time"])
+        else:
+            elapsed = format_elapsed(time.time() - job["start_time"])
         status_str = status_display(job["status"])
-        sys.stdout.write(f"\033[K  {test_id:<{col_test}} {status_str:<{col_status + 9}} {elapsed}\n")
+        log_col = ""
+        if job["status"] in (STATUS_FAIL, STATUS_SUBMIT_ERR):
+            log_col = f"\033[2m{job_log_path(job)}\033[0m"
+        sys.stdout.write(f"\033[K  {test_id:<{col_test}} {status_str:<{col_status + 9}} {elapsed:<{col_time}} {log_col}\n")
 
     pass_count = sum(1 for j in jobs if j["status"] == STATUS_PASS)
     fail_count = sum(1 for j in jobs if j["status"] in (STATUS_FAIL, STATUS_SUBMIT_ERR))
     active_count = len(jobs) - pass_count - fail_count
-    footer = f"  \033[32m{pass_count} passed\033[0m"
-    if fail_count:
-        footer += f", \033[31m{fail_count} failed\033[0m"
-    if active_count:
-        footer += f", {active_count} active"
+    footer = f"  \033[32m{pass_count} passed\033[0m, \033[31m{fail_count} failed\033[0m, {active_count} active"
     sys.stdout.write(f"\033[K{footer}\n")
     sys.stdout.flush()
     return total_lines
@@ -1367,14 +1392,14 @@ def run_checks_for_jobs(jobs: List[Dict[str, Any]], config: Dict[str, Any],
         if run_exit_file.exists():
             rc = run_exit_file.read_text(encoding="utf-8").strip()
             if rc != "0":
-                job["status"] = STATUS_FAIL
+                set_job_status(job, STATUS_FAIL)
                 continue
 
         passed, message = run_check(test_config, test, artifact, project_root, args)
         (artifact / "check_result.txt").write_text(
             f"{'PASS' if passed else 'FAIL'}\t{message}\n", encoding="utf-8"
         )
-        job["status"] = STATUS_PASS if passed else STATUS_FAIL
+        set_job_status(job, STATUS_PASS if passed else STATUS_FAIL)
 
 
 def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
@@ -1405,7 +1430,7 @@ def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
             "run_job_cmd": None,
         }
         if result is None:
-            job_entry["status"] = STATUS_SUBMIT_ERR
+            set_job_status(job_entry, STATUS_SUBMIT_ERR)
         else:
             build_job_cmd, run_job_cmd, binary, build_stderr, stdout_path = result
             job_entry["run_job_cmd"] = run_job_cmd
@@ -1459,7 +1484,7 @@ def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
     if rc != 0 or not array_job_id:
         for job in jobs:
             if job["status"] != STATUS_SUBMIT_ERR:
-                job["status"] = STATUS_SUBMIT_ERR
+                set_job_status(job, STATUS_SUBMIT_ERR)
         draw_dashboard(jobs, first_draw=True)
         return [(str(j["test"]["id"]), False) for j in jobs]
 
@@ -1480,7 +1505,7 @@ def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
             test_env = job["test"].get("_environment", env)
             rc2, run_job_id = sbatch_submit(run_job_cmd, project_root, test_env)
             if rc2 != 0 or not run_job_id:
-                job["status"] = STATUS_SUBMIT_ERR
+                set_job_status(job, STATUS_SUBMIT_ERR)
             else:
                 job["run_job_id"] = run_job_id
 
