@@ -102,8 +102,8 @@ def as_list(value: Any) -> List[str]:
 def replace_placeholders(value: str, placeholders: Dict[str, Any]) -> str:
     result = value
     for key in sorted(placeholders, key=len, reverse=True):
-        result = result.replace("{" + key + "}", str(placeholders[key]))
         result = result.replace("${" + key + "}", str(placeholders[key]))
+        result = result.replace("{" + key + "}", str(placeholders[key]))
     return result
 
 
