@@ -368,6 +368,16 @@ def provider_config(config: Dict[str, Any], test: Dict[str, Any],
     return dict(config.get(section, {}))
 
 
+def metadata_value(info: Dict[str, Any], field: str, mode: str,
+                   default: Any = None) -> Any:
+    mode_key = mode.upper()
+    if f"{field}_{mode_key}" in info:
+        return info[f"{field}_{mode_key}"]
+    if mode == "all" and f"{field}_MPI" in info:
+        return info[f"{field}_MPI"]
+    return info.get(field, default)
+
+
 def print_command(label: str, command: Sequence[str], verbose: bool) -> None:
     print(f"{label}: {command_text(command)}")
     if verbose:
@@ -527,12 +537,12 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
 
     info = test["info"]
     run = provider_config(config, test, "run", config.get("run", {}))
-    run_command = info.get("RUN_COMMAND")
+    run_command = metadata_value(info, "RUN_COMMAND", args.mode)
     if run_command is None:
         run_command = run.get("default_command", "{binary}")
     mapping = placeholders(project_root, grouped_binary_root, test, binary, args)
     command = shell_command(run_command, mapping)
-    run_arguments = info.get("RUN_ARGS")
+    run_arguments = metadata_value(info, "RUN_ARGS", args.mode)
     if run_arguments:
         command += " " + " ".join(shlex.quote(item) for item in as_list(run_arguments))
     environment = os.environ.copy()
@@ -547,6 +557,13 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
     environment["STORM_BIN"] = str(binary)
     environment["THUNDER_TEST_ID"] = str(test["id"])
     environment["THUNDER_TEST_DIR"] = str(test["directory"])
+    task_count = metadata_value(
+        info, "SLURM_NTASKS", args.mode,
+        metadata_value(info, "MPI_NP", args.mode, None),
+    )
+    if task_count:
+        environment["SLURM_NTASKS"] = str(task_count)
+        environment["MPI_NP"] = str(task_count)
     for key, value in config.get("environment", {}).items():
         environment[str(key)] = replace_placeholders(str(value), mapping)
 
@@ -554,8 +571,8 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
     stderr_path = artifact / "run.stderr.log"
     start_epoch = int(time.time())
     (artifact / "run_start_epoch.txt").write_text(f"{start_epoch}\n", encoding="utf-8")
-    run_mode = str(info.get("RUN_MODE", run.get("mode", "direct")))
-    timeout_value = float(info.get("TIMEOUT", run.get("timeout", 3600)))
+    run_mode = str(metadata_value(info, "RUN_MODE", args.mode, run.get("mode", "direct")))
+    timeout_value = float(metadata_value(info, "TIMEOUT", args.mode, run.get("timeout", 3600)))
     run_directory = test["directory"]
     if info.get("RUN_DIR_REL"):
         run_directory = (project_root / str(info["RUN_DIR_REL"])).resolve()
@@ -578,29 +595,41 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
                          f"--error={stderr_path}"]
         if args.partition:
             slurm_command.append(f"--partition={args.partition}")
-        elif info.get("SLURM_PARTITION"):
-            slurm_command.append(f"--partition={info['SLURM_PARTITION']}")
+        else:
+            partition = metadata_value(info, "SLURM_PARTITION", args.mode)
+            if partition:
+                slurm_command.append(f"--partition={partition}")
         extra_slurm_args = [
             replace_placeholders(
                 item,
                 {
-                    "MPI_NP": info.get("MPI_NP", info.get("SLURM_NTASKS", "")),
-                    "SLURM_NTASKS": info.get("SLURM_NTASKS", info.get("MPI_NP", "")),
+                    "MPI_NP": metadata_value(info, "MPI_NP", args.mode,
+                                             metadata_value(info, "SLURM_NTASKS", args.mode, "")),
+                    "SLURM_NTASKS": metadata_value(
+                        info, "SLURM_NTASKS", args.mode,
+                        metadata_value(info, "MPI_NP", args.mode, ""),
+                    ),
                 },
             )
-            for item in as_list(info.get("SBATCH_ARGS", ""))
+            for item in as_list(metadata_value(info, "SBATCH_ARGS", args.mode, ""))
         ]
         has_ntasks_argument = any(
             item in {"-n", "--ntasks"} or item.startswith("--ntasks=")
             for item in extra_slurm_args
         )
-        if (info.get("SLURM_NTASKS") or info.get("MPI_NP")) and not has_ntasks_argument:
-            slurm_command.append(f"--ntasks={info.get('SLURM_NTASKS', info.get('MPI_NP'))}")
-        if info.get("SLURM_NODES"):
-            slurm_command.append(f"--nodes={info['SLURM_NODES']}")
-        if info.get("SLURM_MEM_PER_CPU"):
-            slurm_command.append(f"--mem-per-cpu={info['SLURM_MEM_PER_CPU']}")
-        if as_bool(info.get("SLURM_EXCLUSIVE", False)):
+        task_count = metadata_value(
+            info, "SLURM_NTASKS", args.mode,
+            metadata_value(info, "MPI_NP", args.mode, None),
+        )
+        if task_count and not has_ntasks_argument:
+            slurm_command.append(f"--ntasks={task_count}")
+        node_count = metadata_value(info, "SLURM_NODES", args.mode)
+        if node_count:
+            slurm_command.append(f"--nodes={node_count}")
+        memory_per_cpu = metadata_value(info, "SLURM_MEM_PER_CPU", args.mode)
+        if memory_per_cpu:
+            slurm_command.append(f"--mem-per-cpu={memory_per_cpu}")
+        if as_bool(metadata_value(info, "SLURM_EXCLUSIVE", args.mode, False)):
             slurm_command.append("--exclusive")
         slurm_command.extend(extra_slurm_args)
         wrapped = f"export {binary_variable}={shlex.quote(str(binary))}; {command}"
