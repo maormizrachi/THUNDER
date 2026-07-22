@@ -1519,7 +1519,17 @@ def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
         test_config = test["config"]
         test_root = test["project_root"]
         build = provider_config(test_config, test, "build", test_config.get("build", {}))
+        # Apply per-test profile if available (multi-phase concurrent mode)
+        phase_profile = test.get("_phase_profile")
+        saved_profiles: Dict[str, str] = {}
+        if phase_profile:
+            for profile_dest in ("profile", "config"):
+                if hasattr(args, profile_dest):
+                    saved_profiles[profile_dest] = getattr(args, profile_dest)
+                    setattr(args, profile_dest, phase_profile)
         result = prepare_slurm_commands(test_config, args, test_root, test, artifact, build)
+        for profile_dest, saved_val in saved_profiles.items():
+            setattr(args, profile_dest, saved_val)
         job_entry: Dict[str, Any] = {
             "test": test,
             "artifact": artifact,
@@ -1726,38 +1736,72 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         phases = [args.mode]
     use_sequential = args.no_concurrent or args.sequential or args.local or args.dry_run
-    for phase in phases:
-        args.mode = phase
-        for profile_dest in ("profile", "config"):
-            if hasattr(args, profile_dest):
-                setattr(args, profile_dest, resolve_profile(phase))
-        selected = selected_tests(
-            tests, args, config, strict_mode=len(phases) == 1
-        )
-        if not selected:
-            continue
-        if len(phases) > 1:
-            print(f"\n{'─' * 40}")
-            print(f"  Phase: {phase} ({len(selected)} tests)")
-            print(f"{'─' * 40}")
-        elif not args.dry_run:
-            print(f"\n  THUNDER: Running {len(selected)} tests (mode={phase})\n")
-        phase_root = run_root / phase if len(phases) > 1 else run_root
-        if use_sequential:
-            phase_results.extend(
-                (f"{phase}/{name}" if len(phases) > 1 else name, passed)
-                for name, passed in execute_selected_tests(
-                    config, args, project_root, selected, phase_root
-                )
+
+    if not use_sequential and len(phases) > 1:
+        # Concurrent multi-phase: collect all tests and run in a single dashboard
+        all_selected: List[Dict[str, Any]] = []
+        seen_ids: set = set()
+        for phase in phases:
+            args.mode = phase
+            for profile_dest in ("profile", "config"):
+                if hasattr(args, profile_dest):
+                    setattr(args, profile_dest, resolve_profile(phase))
+            phase_tests = selected_tests(tests, args, config, strict_mode=False)
+            for test in phase_tests:
+                tid = str(test["id"])
+                if tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+                test["_phase"] = phase
+                test["_phase_profile"] = resolve_profile(phase)
+                all_selected.append(test)
+        if all_selected:
+            total_serial = sum(1 for t in all_selected if t["_phase"] == "serial")
+            total_mpi = sum(1 for t in all_selected if t["_phase"] == "mpi")
+            print(f"\n  THUNDER: Running {len(all_selected)} tests "
+                  f"({total_serial} serial, {total_mpi} MPI)\n")
+            results = execute_concurrent_tests(
+                config, args, project_root, all_selected, run_root,
+                max_concurrent=args.concurrent
             )
-        else:
+            test_phase_map = {str(t["id"]): t["_phase"] for t in all_selected}
             phase_results.extend(
-                (f"{phase}/{name}" if len(phases) > 1 else name, passed)
-                for name, passed in execute_concurrent_tests(
-                    config, args, project_root, selected, phase_root,
-                    max_concurrent=args.concurrent
-                )
+                (f"{test_phase_map.get(name, 'unknown')}/{name}", passed)
+                for name, passed in results
             )
+    else:
+        for phase in phases:
+            args.mode = phase
+            for profile_dest in ("profile", "config"):
+                if hasattr(args, profile_dest):
+                    setattr(args, profile_dest, resolve_profile(phase))
+            selected = selected_tests(
+                tests, args, config, strict_mode=len(phases) == 1
+            )
+            if not selected:
+                continue
+            if len(phases) > 1:
+                print(f"\n{'─' * 40}")
+                print(f"  Phase: {phase} ({len(selected)} tests)")
+                print(f"{'─' * 40}")
+            elif not args.dry_run:
+                print(f"\n  THUNDER: Running {len(selected)} tests (mode={phase})\n")
+            phase_root = run_root / phase if len(phases) > 1 else run_root
+            if use_sequential:
+                phase_results.extend(
+                    (f"{phase}/{name}" if len(phases) > 1 else name, passed)
+                    for name, passed in execute_selected_tests(
+                        config, args, project_root, selected, phase_root
+                    )
+                )
+            else:
+                phase_results.extend(
+                    (f"{phase}/{name}" if len(phases) > 1 else name, passed)
+                    for name, passed in execute_concurrent_tests(
+                        config, args, project_root, selected, phase_root,
+                        max_concurrent=args.concurrent
+                    )
+                )
     if not phase_results:
         raise ThunderError("No tests selected")
     run_root.mkdir(parents=True, exist_ok=True)
