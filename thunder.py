@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+
+"""THUNDER: Test Harness for Unified Numerical Development, Evaluation, and Regression."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+
+class ThunderError(RuntimeError):
+    """A user-facing THUNDER configuration or execution error."""
+
+
+def load_json(path: Path) -> Dict[str, Any]:
+    try:
+        with path.open(encoding="utf-8") as stream:
+            value = json.load(stream)
+    except OSError as error:
+        raise ThunderError(f"Unable to read configuration {path}: {error}") from error
+    except json.JSONDecodeError as error:
+        raise ThunderError(f"Invalid JSON in {path}: {error}") from error
+    if not isinstance(value, dict):
+        raise ThunderError(f"Configuration {path} must contain a JSON object")
+    return value
+
+
+def parse_scalar(raw_value: str) -> Any:
+    value = raw_value.strip()
+    if not value:
+        return ""
+    if value[0] in "[{":
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            pass
+    try:
+        tokens = shlex.split(value, comments=False, posix=True)
+    except ValueError as error:
+        raise ThunderError(f"Invalid REGRESSION_INFO value {raw_value!r}: {error}") from error
+    if len(tokens) == 1:
+        return tokens[0]
+    return " ".join(tokens)
+
+
+def parse_regression_info(path: Path) -> Dict[str, Any]:
+    values: Dict[str, Any] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as error:
+        raise ThunderError(f"Unable to read {path}: {error}") from error
+
+    for line_number, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in stripped:
+            raise ThunderError(f"{path}:{line_number}: expected KEY=value")
+        key, raw_value = stripped.split("=", 1)
+        key = key.strip()
+        if not key or any(character.isspace() for character in key):
+            raise ThunderError(f"{path}:{line_number}: invalid key {key!r}")
+        values[key] = parse_scalar(raw_value)
+    return values
+
+
+def as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def as_list(value: Any) -> List[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(item) for item in value]
+    return shlex.split(str(value))
+
+
+def replace_placeholders(value: str, placeholders: Dict[str, Any]) -> str:
+    result = value
+    for key in sorted(placeholders, key=len, reverse=True):
+        result = result.replace("{" + key + "}", str(placeholders[key]))
+    return result
+
+
+def command_with_placeholders(command: Sequence[Any], placeholders: Dict[str, Any]) -> List[str]:
+    result: List[str] = []
+    for item in command:
+        token = str(item)
+        if token.startswith("{") and token.endswith("}") and token[1:-1] in placeholders:
+            replacement = placeholders[token[1:-1]]
+            if isinstance(replacement, list):
+                result.extend(str(part) for part in replacement)
+            elif replacement is not None:
+                result.append(str(replacement))
+            continue
+        result.append(replace_placeholders(token, placeholders))
+    return result
+
+
+def shell_command(value: Any, placeholders: Dict[str, Any]) -> str:
+    return replace_placeholders(str(value), placeholders)
+
+
+def format_slurm_time(value: Any) -> str:
+    text = str(value)
+    if ":" in text:
+        return text
+    seconds = max(1, int(math.ceil(float(text))))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def command_text(command: Sequence[str]) -> str:
+    return " ".join(shlex.quote(part) for part in command)
+
+
+def option_dest(option: Dict[str, Any]) -> str:
+    return str(option.get("dest") or str(option["flags"][0]).lstrip("-").replace("-", "_"))
+
+
+def config_options(config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    options = config.get("options", [])
+    if isinstance(options, dict):
+        normalized: List[Dict[str, Any]] = []
+        for name, definition in options.items():
+            item = dict(definition)
+            item.setdefault("flags", ["--" + name.replace("_", "-")])
+            item.setdefault("dest", name)
+            normalized.append(item)
+        return normalized
+    if not isinstance(options, list):
+        raise ThunderError("config.json 'options' must be an object or array")
+    return [dict(item) for item in options]
+
+
+def add_config_options(parser: argparse.ArgumentParser, config: Dict[str, Any]) -> None:
+    for option in config_options(config):
+        flags = option.get("flags")
+        if not isinstance(flags, list) or not flags:
+            raise ThunderError("Every configured option needs a non-empty 'flags' array")
+        kwargs: Dict[str, Any] = {
+            "dest": option_dest(option),
+            "help": str(option.get("help", "")),
+        }
+        option_type = str(option.get("type", "string"))
+        if option_type == "bool":
+            kwargs["action"] = "store_true"
+            kwargs["default"] = as_bool(option.get("default", False))
+        else:
+            kwargs["default"] = option.get("default")
+            if option_type == "int":
+                kwargs["type"] = int
+            elif option_type == "float":
+                kwargs["type"] = float
+            elif option_type == "enum":
+                kwargs["choices"] = option.get("choices", [])
+            elif option_type == "list":
+                kwargs["action"] = "append"
+            elif option_type != "string":
+                raise ThunderError(f"Unsupported option type {option_type!r}")
+        cmake = option.get("cmake")
+        if cmake:
+            kwargs["help"] += f" [CMake: {json.dumps(cmake, sort_keys=True)}]"
+        parser.add_argument(*[str(flag) for flag in flags], **kwargs)
+
+
+def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=str(config.get("description", "THUNDER regression test runner"))
+    )
+    parser.add_argument("--config", default=str(config_path), help="Project config.json path")
+    parser.add_argument("--list-tests", action="store_true", help="List discovered tests and exit")
+    parser.add_argument("--test", action="append", help="Run only this test; repeatable")
+    parser.add_argument("--mode", choices=["serial", "mpi", "all"], default="all",
+                        help="Filter tests by TAGS")
+    parser.add_argument("--nproc", type=int, default=os.cpu_count() or 1,
+                        help="Build parallelism")
+    parser.add_argument("--artifact-dir", help="Override the regression artifact directory")
+    parser.add_argument("--keep-artifacts", action="store_true", help="Keep artifacts on success")
+    parser.add_argument("--verbose", action="store_true", help="Print commands and subprocess output")
+    parser.add_argument("--dry-run", action="store_true", help="Print resolved work without executing")
+    parser.add_argument("--recheck", action="store_true", help="Run checks against the latest artifact")
+    parser.add_argument("--local", action="store_true", help="Run SLURM tests directly")
+    parser.add_argument("--partition", help="Override the SLURM partition")
+    parser.add_argument("--sequential", action="store_true", help="Run tests sequentially")
+    add_config_options(parser, config)
+    return parser
+
+
+def resolve_project_root(config: Dict[str, Any], config_path: Path) -> Path:
+    config_directory = config_path.parent.resolve()
+    project_root = Path(str(config.get("project_root", ".")))
+    if not project_root.is_absolute():
+        project_root = config_directory / project_root
+    return project_root.resolve()
+
+
+def discover_tests(config: Dict[str, Any], project_root: Path) -> List[Dict[str, Any]]:
+    discovery = config.get("discovery", {})
+    metadata_name = str(discovery.get("metadata", "REGRESSION_INFO"))
+    roots = discovery.get("test_roots", [])
+    if not isinstance(roots, list) or not roots:
+        raise ThunderError("config.json discovery.test_roots must be a non-empty array")
+
+    discovered: List[Dict[str, Any]] = []
+    for root_definition in roots:
+        if isinstance(root_definition, str):
+            root_path = root_definition
+            namespace = Path(root_definition).name
+        else:
+            root_path = str(root_definition["path"])
+            namespace = str(root_definition.get("namespace", Path(root_path).name))
+        root = (project_root / root_path).resolve()
+        if not root.is_dir():
+            continue
+        for metadata in sorted(root.rglob(metadata_name)):
+            test_directory = metadata.parent
+            info = parse_regression_info(metadata)
+            relative = test_directory.relative_to(root).as_posix()
+            test_name = relative if relative != "." else test_directory.name
+            info.setdefault("TEST_ID", test_name)
+            info.setdefault("BUILD_TARGET", test_directory.name)
+            discovered.append({
+                "info": info,
+                "directory": test_directory,
+                "metadata": metadata,
+                "namespace": namespace,
+                "relative": relative,
+            })
+
+    names: Dict[str, int] = {}
+    for item in discovered:
+        names[str(item["info"]["TEST_ID"])] = names.get(str(item["info"]["TEST_ID"]), 0) + 1
+    for item in discovered:
+        base_name = str(item["info"]["TEST_ID"])
+        if names[base_name] > 1:
+            item["id"] = f"{item['namespace']}/{base_name}"
+        else:
+            item["id"] = base_name
+        item["info"]["TEST_ID"] = item["id"]
+    return discovered
+
+
+def test_matches_mode(test: Dict[str, Any], mode: str) -> bool:
+    if mode == "all":
+        return True
+    tags = {str(tag).lower() for tag in as_list(test["info"].get("TAGS", ""))}
+    return mode in tags
+
+
+def selected_tests(tests: List[Dict[str, Any]], args: argparse.Namespace,
+                   config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    selected = [test for test in tests if test_matches_mode(test, args.mode)]
+    if args.test:
+        wanted = set(args.test)
+        aliases = {str(test["info"].get("LEGACY_TEST_ID")) for test in tests
+                   if test["info"].get("LEGACY_TEST_ID")}
+        selected = [
+            test for test in selected
+            if test["id"] in wanted or test["info"].get("LEGACY_TEST_ID") in wanted
+        ]
+        unknown = wanted - {str(test["id"]) for test in selected}
+        unknown -= aliases
+        if unknown:
+            raise ThunderError("Unknown or mode-filtered test: " + ", ".join(sorted(unknown)))
+    return selected
+
+
+def placeholders(project_root: Path, build_dir: Path, test: Dict[str, Any],
+                 binary: Path, args: argparse.Namespace) -> Dict[str, Any]:
+    info = test["info"]
+    values: Dict[str, Any] = {
+        "project_root": project_root,
+        "build_dir": build_dir,
+        "test_dir": test["directory"],
+        "metadata": test["metadata"],
+        "test_id": test["id"],
+        "build_target": info.get("BUILD_TARGET", test["directory"].name),
+        "build_test_name": info.get("BUILD_TEST_NAME", info.get("BUILD_TARGET", test["directory"].name)),
+        "binary": binary,
+        "nproc": args.nproc,
+        "test.build_args": info.get("BUILD_ARGS", ""),
+        "test.run_args": info.get("RUN_ARGS", ""),
+    }
+    for key, value in info.items():
+        values[f"test.{key}"] = value
+    return values
+
+
+def cmake_arguments(config: Dict[str, Any], args: argparse.Namespace) -> List[str]:
+    result = [str(item) for item in config.get("build", {}).get("configure_args", [])]
+    for option in config_options(config):
+        destination = option_dest(option)
+        value = getattr(args, destination, option.get("default"))
+        if value is None:
+            continue
+        mapping = option.get("cmake")
+        if not mapping:
+            continue
+        mappings = mapping.items() if isinstance(mapping, dict) else mapping
+        if isinstance(mapping, dict):
+            mappings = mapping.items()
+        for key, mapped_value in mappings:
+            if isinstance(mapped_value, bool):
+                mapped_value = "ON" if mapped_value else "OFF"
+            text = str(mapped_value)
+            if "{value}" in text:
+                text = text.replace("{value}", str(value))
+            elif option.get("type") == "bool":
+                if not as_bool(value):
+                    continue
+            else:
+                text = str(value)
+            result.append(f"-D{key}={text}")
+    return result
+
+
+def print_command(label: str, command: Sequence[str], verbose: bool) -> None:
+    print(f"{label}: {command_text(command)}")
+    if verbose:
+        sys.stdout.flush()
+
+
+def run_process(command: Sequence[str], cwd: Path, stdout_path: Path, stderr_path: Path,
+                timeout: Optional[float], env: Dict[str, str], verbose: bool) -> int:
+    stdout_stream = stdout_path.open("w", encoding="utf-8")
+    stderr_stream = stderr_path.open("w", encoding="utf-8")
+    try:
+        process = subprocess.Popen(
+            list(command), cwd=str(cwd), env=env,
+            stdout=stdout_stream, stderr=stderr_stream
+        )
+        try:
+            return process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            return 124
+    finally:
+        stdout_stream.close()
+        stderr_stream.close()
+    if verbose:
+        print(f"Completed with exit code {process.returncode}")
+
+
+def configure_and_build(config: Dict[str, Any], args: argparse.Namespace,
+                        project_root: Path, tests: List[Dict[str, Any]]) -> bool:
+    build = config.get("build", {})
+    mode = str(build.get("mode", "grouped"))
+    build_directory = (project_root / str(build.get("build_dir", "build_regression"))).resolve()
+    build_directory.mkdir(parents=True, exist_ok=True)
+    base_placeholders = {"project_root": project_root, "build_dir": build_directory, "nproc": args.nproc}
+    configure = command_with_placeholders(build.get("configure_command", []), base_placeholders)
+    configure.extend(cmake_arguments(config, args))
+    if not configure:
+        raise ThunderError("build.configure_command must be configured")
+    if args.dry_run:
+        print_command("configure", configure, args.verbose)
+    else:
+        print_command("configure", configure, args.verbose)
+        result = subprocess.run(configure, cwd=str(project_root))
+        if result.returncode != 0:
+            return False
+
+    if mode == "grouped":
+        build_command = command_with_placeholders(
+            build.get("build_command", []), base_placeholders
+        )
+        if not build_command:
+            raise ThunderError("Grouped builds need build.build_command")
+        targets = [str(test["info"].get("BUILD_TARGET", test["directory"].name)) for test in tests]
+        if targets:
+            build_command.extend(["--target", *targets])
+        if args.dry_run:
+            print_command("build", build_command, args.verbose)
+            return True
+        print_command("build", build_command, args.verbose)
+        return subprocess.run(build_command, cwd=str(project_root)).returncode == 0
+    return True
+
+
+def per_test_build(config: Dict[str, Any], args: argparse.Namespace, project_root: Path,
+                   test: Dict[str, Any]) -> Tuple[bool, Path]:
+    build = config.get("build", {})
+    build_directory = (project_root / str(build.get("build_dir", "build"))).resolve()
+    binary_template = str(build.get("binary", "{project_root}/build/{test_id}"))
+    binary = Path(replace_placeholders(binary_template, placeholders(
+        project_root, build_directory, test, Path(binary_template), args
+    ))).expanduser()
+    build_command = command_with_placeholders(
+        build.get("command", []),
+        placeholders(project_root, build_directory, test, binary, args)
+    )
+    build_args = as_list(test["info"].get("BUILD_ARGS", ""))
+    build_command.extend(build_args)
+    if not build_command:
+        raise ThunderError("Per-test builds need build.command")
+    print_command("build", build_command, args.verbose)
+    if args.dry_run:
+        return True, binary
+    result = subprocess.run(build_command, cwd=str(project_root))
+    return result.returncode == 0, binary
+
+
+def latest_artifact(artifact_root: Path, test_id: str) -> Optional[Path]:
+    candidates = sorted(
+        (path / test_id for path in artifact_root.iterdir() if path.is_dir()
+         and (path / test_id).is_dir()),
+        reverse=True,
+    )
+    return candidates[0] if candidates else None
+
+
+def run_check(config: Dict[str, Any], test: Dict[str, Any], artifact: Path,
+              project_root: Path, args: argparse.Namespace) -> Tuple[bool, str]:
+    check = test["info"].get("CHECK_FUNCTION")
+    check_library = config.get("checks", {}).get("library")
+    if not check:
+        return True, "no check configured"
+    if not check_library:
+        return False, "CHECK_FUNCTION configured but checks.library is missing"
+    library = (project_root / str(check_library)).resolve()
+    command = (
+        f"source {shlex.quote(str(library))}; "
+        f"if {check} {shlex.quote(str(test['directory']))} 0 "
+        f"{shlex.quote(str(artifact / 'run.stdout.log'))} "
+        f"{shlex.quote(str(artifact / 'run.stderr.log'))}; then rc=0; "
+        f"else rc=$?; fi; "
+        f"printf '__THUNDER_CHECK_MSG__%s\\n' \"${{REGRESSION_CHECK_MSG:-}}\"; exit $rc"
+    )
+    check_stdout = artifact / "check.stdout.log"
+    check_stderr = artifact / "check.stderr.log"
+    result = subprocess.run(
+        ["bash", "-lc", command], cwd=str(project_root),
+        stdout=check_stdout.open("w", encoding="utf-8"),
+        stderr=check_stderr.open("w", encoding="utf-8"),
+    )
+    message = ""
+    for line in check_stdout.read_text(encoding="utf-8").splitlines():
+        if line.startswith("__THUNDER_CHECK_MSG__"):
+            message = line[len("__THUNDER_CHECK_MSG__"):]
+    return result.returncode == 0, message or f"check exit code {result.returncode}"
+
+
+def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Path,
+             test: Dict[str, Any], artifact: Path, grouped_binary_root: Path) -> bool:
+    build = config.get("build", {})
+    mode = str(build.get("mode", "grouped"))
+    if mode == "per_test":
+        built, binary = per_test_build(config, args, project_root, test)
+        if not built:
+            (artifact / "build_status.txt").write_text("1\n", encoding="utf-8")
+            return False
+    else:
+        binary_template = str(build.get("binary", "{build_dir}/examples/{build_target}"))
+        binary = Path(replace_placeholders(binary_template, placeholders(
+            project_root, grouped_binary_root, test, Path(binary_template), args
+        ))).expanduser()
+    (artifact / "build_status.txt").write_text("0\n", encoding="utf-8")
+    if not args.dry_run and not binary.exists():
+        (artifact / "run_detail.txt").write_text(f"Binary not found: {binary}\n", encoding="utf-8")
+        return False
+
+    info = test["info"]
+    run_command = info.get("RUN_COMMAND")
+    if run_command is None:
+        run_command = config.get("run", {}).get("default_command", "{binary}")
+    mapping = placeholders(project_root, grouped_binary_root, test, binary, args)
+    command = shell_command(run_command, mapping)
+    run_arguments = info.get("RUN_ARGS")
+    if run_arguments:
+        command += " " + " ".join(shlex.quote(item) for item in as_list(run_arguments))
+    environment = os.environ.copy()
+    binary_variable = str(config.get("run", {}).get("binary_environment", "THUNDER_BIN"))
+    environment[binary_variable] = str(binary)
+    environment["THUNDER_BIN"] = str(binary)
+    environment["THUNDER_TEST_ID"] = str(test["id"])
+    environment["THUNDER_TEST_DIR"] = str(test["directory"])
+    for key, value in config.get("environment", {}).items():
+        environment[str(key)] = replace_placeholders(str(value), mapping)
+
+    stdout_path = artifact / "run.stdout.log"
+    stderr_path = artifact / "run.stderr.log"
+    start_epoch = int(time.time())
+    (artifact / "run_start_epoch.txt").write_text(f"{start_epoch}\n", encoding="utf-8")
+    run_mode = str(info.get("RUN_MODE", config.get("run", {}).get("mode", "direct")))
+    timeout_value = float(info.get("TIMEOUT", config.get("run", {}).get("timeout", 3600)))
+    if args.local:
+        run_mode = "direct"
+    if args.dry_run:
+        print(f"run {test['id']}: {command}")
+        return True
+
+    if run_mode == "slurm":
+        slurm_command = ["sbatch", "--wait", f"--time={format_slurm_time(timeout_value)}",
+                         f"--job-name=thunder_{str(test['id']).replace('/', '_')}",
+                         f"--chdir={test['directory']}", f"--output={stdout_path}",
+                         f"--error={stderr_path}"]
+        if args.partition:
+            slurm_command.append(f"--partition={args.partition}")
+        elif info.get("SLURM_PARTITION"):
+            slurm_command.append(f"--partition={info['SLURM_PARTITION']}")
+        if info.get("SLURM_NTASKS") or info.get("MPI_NP"):
+            slurm_command.append(f"--ntasks={info.get('SLURM_NTASKS', info.get('MPI_NP'))}")
+        if info.get("SLURM_NODES"):
+            slurm_command.append(f"--nodes={info['SLURM_NODES']}")
+        if info.get("SLURM_MEM_PER_CPU"):
+            slurm_command.append(f"--mem-per-cpu={info['SLURM_MEM_PER_CPU']}")
+        wrapped = f"export {binary_variable}={shlex.quote(str(binary))}; {command}"
+        slurm_command.extend(["--wrap", wrapped])
+        print_command("run", slurm_command, args.verbose)
+        result = subprocess.run(slurm_command, cwd=str(project_root), env=environment)
+        return_code = result.returncode
+    else:
+        print(f"run {test['id']}: {command}")
+        return_code = run_process(
+            ["bash", "-lc", command], test["directory"], stdout_path, stderr_path,
+            timeout_value, environment, args.verbose
+        )
+    (artifact / "run_exit_code.txt").write_text(f"{return_code}\n", encoding="utf-8")
+    (artifact / "run_end_epoch.txt").write_text(f"{int(time.time())}\n", encoding="utf-8")
+    if return_code != 0:
+        return False
+    passed, message = run_check(config, test, artifact, project_root, args)
+    (artifact / "check_result.txt").write_text(
+        f"{'PASS' if passed else 'FAIL'}\t{message}\n", encoding="utf-8"
+    )
+    return passed
+
+
+def list_tests(tests: Iterable[Dict[str, Any]]) -> None:
+    for test in tests:
+        info = test["info"]
+        tags = info.get("TAGS", "")
+        print(f"{test['id']}\t{tags}\t{test['directory']}\t{test['metadata']}")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    bootstrap = argparse.ArgumentParser(add_help=False)
+    bootstrap.add_argument("--config", required=True)
+    bootstrap_args, _ = bootstrap.parse_known_args(argv)
+    config_path = Path(bootstrap_args.config).expanduser().resolve()
+    config = load_json(config_path)
+    parser = build_parser(config, config_path)
+    args = parser.parse_args(argv)
+    project_root = resolve_project_root(config, config_path)
+    tests = discover_tests(config, project_root)
+
+    if args.list_tests:
+        list_tests(tests)
+        return 0
+    selected = selected_tests(tests, args, config)
+    if not selected:
+        raise ThunderError("No tests selected")
+
+    if args.recheck:
+        artifact_root = Path(args.artifact_dir or config.get("artifact_root", "regression_results"))
+        if not artifact_root.is_absolute():
+            artifact_root = project_root / artifact_root
+        success = True
+        for test in selected:
+            artifact = latest_artifact(artifact_root, str(test["id"]))
+            if artifact is None:
+                print(f"{test['id']}: no artifact found", file=sys.stderr)
+                success = False
+                continue
+            passed, message = run_check(config, test, artifact, project_root, args)
+            print(f"{test['id']}: {'PASS' if passed else 'FAIL'} {message}")
+            success = success and passed
+        return 0 if success else 1
+
+    artifact_root = Path(args.artifact_dir or config.get("artifact_root", "regression_results"))
+    if not artifact_root.is_absolute():
+        artifact_root = project_root / artifact_root
+    run_root = artifact_root / time.strftime("%Y%m%d_%H%M%S")
+    run_root.mkdir(parents=True, exist_ok=True)
+    grouped_binary_root = (project_root / str(config.get("build", {}).get(
+        "build_dir", "build_regression"
+    ))).resolve()
+
+    if str(config.get("build", {}).get("mode", "grouped")) == "grouped":
+        if not configure_and_build(config, args, project_root, selected):
+            return 1
+    results: List[Tuple[str, bool]] = []
+    for test in selected:
+        artifact = run_root / str(test["id"])
+        artifact.mkdir(parents=True, exist_ok=True)
+        passed = run_test(config, args, project_root, test, artifact, grouped_binary_root)
+        results.append((str(test["id"]), passed))
+        print(f"{test['id']}: {'PASS' if passed else 'FAIL'}")
+    summary = run_root / "summary.txt"
+    summary.write_text(
+        "\n".join(f"{name}\t{'PASS' if passed else 'FAIL'}" for name, passed in results) + "\n",
+        encoding="utf-8",
+    )
+    success = all(passed for _, passed in results)
+    if success and not args.keep_artifacts and not args.dry_run:
+        import shutil
+        shutil.rmtree(run_root)
+    return 0 if success else 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except ThunderError as error:
+        print(f"THUNDER error: {error}", file=sys.stderr)
+        raise SystemExit(2)

@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "THUNDER project configuration",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "project_root",
+    "discovery",
+    "build"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "description": {
+      "type": "string"
+    },
+    "project_root": {
+      "type": "string"
+    },
+    "artifact_root": {
+      "type": "string"
+    },
+    "discovery": {
+      "type": "object",
+      "required": [
+        "test_roots"
+      ],
+      "properties": {
+        "metadata": {
+          "type": "string",
+          "default": "REGRESSION_INFO"
+        },
+        "test_roots": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "path"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "namespace": {
+                    "type": "string"
+                  }
+                },
+                "additionalProperties": false
+              }
+            ]
+          },
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "build": {
+      "type": "object",
+      "required": [
+        "mode",
+        "configure_command"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "grouped",
+            "per_test"
+          ]
+        },
+        "build_dir": {
+          "type": "string"
+        },
+        "configure_command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "build_command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "binary": {
+          "type": "string"
+        },
+        "configure_args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "run": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "direct",
+            "slurm"
+          ]
+        },
+        "default_command": {
+          "type": "string"
+        },
+        "binary_environment": {
+          "type": "string"
+        },
+        "timeout": {
+          "type": [
+            "number",
+            "string"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "checks": {
+      "type": "object",
+      "properties": {
+        "library": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "options": {
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        {
+          "type": "object"
+        }
+      ]
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false
+}
