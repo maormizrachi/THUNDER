@@ -1343,18 +1343,25 @@ def job_log_path(job: Dict[str, Any]) -> str:
 def draw_dashboard(jobs: List[Dict[str, Any]], first_draw: bool = False) -> int:
     """Draw/redraw the live dashboard. Returns number of lines drawn."""
     col_test = 30
+    col_origin = 8
     col_status = 18
     col_time = 9
     col_cores = 5
     col_nodes = 5
     has_mpi = any(job.get("nodes", 0) > 0 for job in jobs)
+    has_subproject = any(job["test"].get("context_name", "root") != "root" for job in jobs)
     total_lines = len(jobs) + 3
 
     if not first_draw:
         sys.stdout.write(f"\033[{total_lines}A")
 
-    header = f"  {'Test':<{col_test}} {'Status':<{col_status}} {'Time':<{col_time}} {'Cores':<{col_cores}}"
-    sep = f"  {'─' * col_test} {'─' * col_status} {'─' * col_time} {'─' * col_cores}"
+    header = f"  {'Test':<{col_test}}"
+    sep = f"  {'─' * col_test}"
+    if has_subproject:
+        header += f" {'Origin':<{col_origin}}"
+        sep += f" {'─' * col_origin}"
+    header += f" {'Status':<{col_status}} {'Time':<{col_time}} {'Cores':<{col_cores}}"
+    sep += f" {'─' * col_status} {'─' * col_time} {'─' * col_cores}"
     if has_mpi:
         header += f" {'Nodes':<{col_nodes}}"
         sep += f" {'─' * col_nodes}"
@@ -1377,10 +1384,15 @@ def draw_dashboard(jobs: List[Dict[str, Any]], first_draw: bool = False) -> int:
         nodes = job.get("nodes", 0)
         cores_str = str(cores) if cores > 1 else ""
         nodes_str = str(nodes) if nodes > 0 else ""
+        origin = job["test"].get("context_name", "root")
+        origin_str = origin if origin != "root" else ""
         log_col = ""
         if job["status"] in (STATUS_FAIL, STATUS_SUBMIT_ERR):
             log_col = f"\033[2m{job_log_path(job)}\033[0m"
-        line = f"\033[K  {test_id:<{col_test}} {status_str:<{col_status + 9}} {elapsed:<{col_time}} {cores_str:<{col_cores}}"
+        line = f"\033[K  {test_id:<{col_test}}"
+        if has_subproject:
+            line += f" {origin_str:<{col_origin}}"
+        line += f" {status_str:<{col_status + 9}} {elapsed:<{col_time}} {cores_str:<{col_cores}}"
         if has_mpi:
             line += f" {nodes_str:<{col_nodes}}"
         line += f" {log_col}\n"
