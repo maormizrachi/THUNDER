@@ -1235,6 +1235,14 @@ def submit_test_jobs(config: Dict[str, Any], args: argparse.Namespace,
     return build_job_id, run_job_id, ""
 
 
+def cancel_run_job(run_job_id: str) -> None:
+    """Cancel the run job when its build has failed."""
+    if not run_job_id:
+        return
+    subprocess.run(["scancel", run_job_id],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def poll_job_states(jobs: List[Dict[str, Any]]) -> None:
     """Poll all SLURM jobs in a single squeue call and update statuses."""
     all_ids = []
@@ -1271,12 +1279,14 @@ def poll_job_states(jobs: List[Dict[str, Any]]) -> None:
             job["status"] = STATUS_BUILDING
         elif build_id and build_state in ("FAILED", "CANCELLED", "TIMEOUT",
                                           "NODE_FAIL", "OUT_OF_MEMORY"):
+            cancel_run_job(run_id)
             set_job_status(job, STATUS_FAIL)
             continue
         elif build_id and not build_state:
             build_status_file = job["artifact"] / "build_status.txt"
             if build_status_file.exists():
                 if build_status_file.read_text(encoding="utf-8").strip() != "0":
+                    cancel_run_job(run_id)
                     set_job_status(job, STATUS_FAIL)
                     continue
             if run_id and run_state == "PENDING":
