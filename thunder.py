@@ -908,7 +908,15 @@ def format_result(test_id: str, passed: bool, artifact: Optional[Path] = None,
     if dry_run:
         return f"  {test_id}: DRY-RUN"
     if passed:
-        return f"  \033[32m✓\033[0m {test_id}: PASS"
+        lines = f"  \033[32m✓\033[0m {test_id}: PASS"
+        if artifact:
+            stdout_log = artifact / "run.stdout.log"
+            stderr_log = artifact / "run.stderr.log"
+            if stdout_log.exists():
+                lines += f"\n    \033[2mstdout: {stdout_log}\033[0m"
+            if stderr_log.exists():
+                lines += f"\n    \033[2mstderr: {stderr_log}\033[0m"
+        return lines
     reason, log_path = failure_reason(artifact) if artifact else ("unknown", "")
     return f"  \033[31m✗\033[0m {test_id}: FAIL ({reason})\n    \033[2m→ {log_path}\033[0m"
 
