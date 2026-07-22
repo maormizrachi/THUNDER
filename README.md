@@ -52,6 +52,8 @@ It defines:
 - `run` or provider-specific `runs`: direct/SLURM defaults and binary
   environment variables;
 - `checks`: project check-library locations;
+- `subprojects`: optional project-relative `config.json` files to load
+  recursively;
 - `options`: project-specific command-line options and their CMake mappings;
 - `environment`: variables exported to test commands.
 
@@ -85,6 +87,28 @@ For example:
 Configured options automatically appear in `--help`. A CMake mapping can be
 fixed, such as `"PROJECT_WITH_MPI": "ON"`, or value-based, such as
 `"CMAKE_BUILD_TYPE": "{value}"`.
+
+### Subproject integration
+
+A parent project can include another project's THUNDER configuration instead
+of copying its test roots, build commands, run settings, or check libraries:
+
+```json
+{
+  "subprojects": [
+    {
+      "name": "storm",
+      "config": "source/monte/regression_tests/config.json"
+    }
+  ]
+}
+```
+
+THUNDER loads subprojects recursively. Each subproject keeps its own project
+root, `REGRESSION_INFO` roots, build configuration, run mode, environment,
+and checks. The parent runner shares the selected mode, command-line options,
+artifact root, and final summary. Test IDs are namespaced only when two
+subprojects expose the same local ID.
 
 ### 3. Add a test
 

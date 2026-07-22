@@ -60,6 +60,31 @@
       },
       "additionalProperties": false
     },
+    "subprojects": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "object",
+            "required": [
+              "config"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "config": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
     "build": {
       "type": "object",
       "required": [

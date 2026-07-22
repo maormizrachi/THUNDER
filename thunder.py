@@ -225,6 +225,55 @@ def resolve_project_root(config: Dict[str, Any], config_path: Path) -> Path:
     return project_root.resolve()
 
 
+def load_contexts(config: Dict[str, Any], config_path: Path,
+                  context_name: str = "root",
+                  visited: Optional[set] = None) -> List[Dict[str, Any]]:
+    if visited is None:
+        visited = set()
+    resolved_path = config_path.resolve()
+    if resolved_path in visited:
+        raise ThunderError(f"Recursive subproject configuration detected at {resolved_path}")
+    visited.add(resolved_path)
+    context = {
+        "config": config,
+        "config_path": resolved_path,
+        "project_root": resolve_project_root(config, resolved_path),
+        "name": context_name,
+    }
+    contexts = [context]
+    for subproject in config.get("subprojects", []):
+        if isinstance(subproject, str):
+            subproject_name = Path(subproject).stem
+            subproject_config_path = subproject
+        else:
+            subproject_name = str(subproject.get("name", Path(str(subproject["config"])).stem))
+            subproject_config_path = str(subproject["config"])
+        child_path = Path(subproject_config_path)
+        if not child_path.is_absolute():
+            child_path = resolved_path.parent / child_path
+        child_path = child_path.resolve()
+        child_config = load_json(child_path)
+        validate_config(child_config, child_path)
+        contexts.extend(load_contexts(child_config, child_path, subproject_name, visited.copy()))
+    return contexts
+
+
+def merged_config_options(contexts: List[Dict[str, Any]],
+                          root_config: Dict[str, Any]) -> Dict[str, Any]:
+    merged = dict(root_config)
+    options: List[Dict[str, Any]] = []
+    seen = set()
+    for context in contexts:
+        for option in config_options(context["config"]):
+            identity = option_dest(option)
+            if identity in seen:
+                continue
+            options.append(option)
+            seen.add(identity)
+    merged["options"] = options
+    return merged
+
+
 def discover_tests(config: Dict[str, Any], project_root: Path) -> List[Dict[str, Any]]:
     discovery = config.get("discovery", {})
     metadata_name = str(discovery.get("metadata", "REGRESSION_INFO"))
@@ -270,6 +319,31 @@ def discover_tests(config: Dict[str, Any], project_root: Path) -> List[Dict[str,
             item["id"] = base_name
         item["info"]["TEST_ID"] = item["id"]
     return discovered
+
+
+def discover_all_tests(contexts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    tests: List[Dict[str, Any]] = []
+    for context in contexts:
+        context_tests = discover_tests(context["config"], context["project_root"])
+        for test in context_tests:
+            test["config"] = context["config"]
+            test["config_path"] = context["config_path"]
+            test["project_root"] = context["project_root"]
+            test["context_name"] = context["name"]
+            test["local_id"] = str(test["info"].get("TEST_ID", test["id"]))
+            tests.append(test)
+
+    names: Dict[str, int] = {}
+    for test in tests:
+        names[test["local_id"]] = names.get(test["local_id"], 0) + 1
+    for test in tests:
+        local_id = test["local_id"]
+        test["id"] = (
+            f"{test['context_name']}/{local_id}"
+            if names[local_id] > 1 else local_id
+        )
+        test["info"]["TEST_ID"] = test["id"]
+    return tests
 
 
 def test_matches_mode(test: Dict[str, Any], mode: str) -> bool:
@@ -670,9 +744,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     config_path = Path(bootstrap_args.config).expanduser().resolve()
     config = load_json(config_path)
     validate_config(config, config_path)
-    parser = build_parser(config, config_path)
+    contexts = load_contexts(config, config_path)
+    parser_config = merged_config_options(contexts, config)
+    parser = build_parser(parser_config, config_path)
     args = parser.parse_args(argv)
-    for option in config_options(config):
+    for option in config_options(parser_config):
         mode_when_true = option.get("mode_when_true")
         if mode_when_true and as_bool(getattr(args, option_dest(option), False)):
             if args.mode == str(config.get("defaults", {}).get("mode", "all")):
@@ -692,7 +768,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else:
             print(f"No results directory to clean ({artifact_root})")
         return 0
-    tests = discover_tests(config, project_root)
+    tests = discover_all_tests(contexts)
 
     if args.list_tests:
         list_tests(tests)
@@ -712,7 +788,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"{test['id']}: no artifact found", file=sys.stderr)
                 success = False
                 continue
-            passed, message = run_check(config, test, artifact, project_root, args)
+            passed, message = run_check(
+                test["config"], test, artifact, test["project_root"], args
+            )
             print(f"{test['id']}: {'PASS' if passed else 'FAIL'} {message}")
             success = success and passed
         return 0 if success else 1
@@ -723,26 +801,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_root = artifact_root / time.strftime("%Y%m%d_%H%M%S")
     run_root.mkdir(parents=True, exist_ok=True)
     grouped_binary_roots: Dict[str, Path] = {}
-    grouped_providers = {str(test.get("provider", "default")) for test in selected
-                         if provider_config(config, test, "build", config.get("build", {})).get(
-                             "mode", "grouped"
-                         ) == "grouped"}
-    for provider in grouped_providers:
-        provider_tests = [test for test in selected if str(test.get("provider", "default")) == provider]
-        build = provider_config(config, provider_tests[0], "build", config.get("build", {}))
-        if not configure_and_build(config, args, project_root, provider_tests, build):
+    build_groups: Dict[str, List[Dict[str, Any]]] = {}
+    for test in selected:
+        test_config = test["config"]
+        build = provider_config(test_config, test, "build", test_config.get("build", {}))
+        if build.get("mode", "grouped") != "grouped":
+            continue
+        group_key = str(test["config_path"])
+        build_groups.setdefault(group_key, []).append(test)
+    for group_key, group_tests in build_groups.items():
+        first_test = group_tests[0]
+        test_config = first_test["config"]
+        test_root = first_test["project_root"]
+        build = provider_config(test_config, first_test, "build", test_config.get("build", {}))
+        if not configure_and_build(test_config, args, test_root, group_tests, build):
             return 1
-        grouped_binary_roots[provider] = (project_root / str(
+        grouped_binary_roots[group_key] = (test_root / str(
             build.get("build_dir", "build_regression")
         )).resolve()
     results: List[Tuple[str, bool]] = []
     for test in selected:
         artifact = run_root / str(test["id"])
         artifact.mkdir(parents=True, exist_ok=True)
-        provider = str(test.get("provider", "default"))
-        build = provider_config(config, test, "build", config.get("build", {}))
-        grouped_binary_root = grouped_binary_roots.get(provider, project_root)
-        passed = run_test(config, args, project_root, test, artifact, grouped_binary_root, build)
+        test_config = test["config"]
+        test_root = test["project_root"]
+        build = provider_config(test_config, test, "build", test_config.get("build", {}))
+        grouped_binary_root = grouped_binary_roots.get(str(test["config_path"]), test_root)
+        passed = run_test(
+            test_config, args, test_root, test, artifact, grouped_binary_root, build
+        )
         results.append((str(test["id"]), passed))
         status = "DRY-RUN" if args.dry_run else ("PASS" if passed else "FAIL")
         print(f"{test['id']}: {status}")

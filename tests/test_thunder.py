@@ -9,6 +9,38 @@ import thunder
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_subproject_configs_are_loaded_recursively(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            child = root / "child"
+            child.mkdir()
+            (child / "config.json").write_text(
+                json.dumps({
+                    "schema_version": 1,
+                    "project_root": ".",
+                    "discovery": {"test_roots": ["examples"]},
+                    "build": {
+                        "mode": "grouped",
+                        "configure_command": ["true"],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            contexts = thunder.load_contexts(
+                {
+                    "schema_version": 1,
+                    "project_root": ".",
+                    "discovery": {"test_roots": ["examples"]},
+                    "build": {
+                        "mode": "grouped",
+                        "configure_command": ["true"],
+                    },
+                    "subprojects": [{"name": "child", "config": "child/config.json"}],
+                },
+                root / "config.json",
+            )
+            self.assertEqual([context["name"] for context in contexts], ["root", "child"])
+
     def test_regression_info_is_automatically_discovered(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
