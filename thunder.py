@@ -234,10 +234,11 @@ def load_contexts(config: Dict[str, Any], config_path: Path,
     if resolved_path in visited:
         raise ThunderError(f"Recursive subproject configuration detected at {resolved_path}")
     visited.add(resolved_path)
+    project_root = resolve_project_root(config, resolved_path)
     context = {
         "config": config,
         "config_path": resolved_path,
-        "project_root": resolve_project_root(config, resolved_path),
+        "project_root": project_root,
         "name": context_name,
     }
     contexts = [context]
@@ -250,7 +251,7 @@ def load_contexts(config: Dict[str, Any], config_path: Path,
             subproject_config_path = str(subproject["config"])
         child_path = Path(subproject_config_path)
         if not child_path.is_absolute():
-            child_path = resolved_path.parent / child_path
+            child_path = project_root / child_path
         child_path = child_path.resolve()
         child_config = load_json(child_path)
         validate_config(child_config, child_path)
