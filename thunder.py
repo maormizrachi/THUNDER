@@ -1239,7 +1239,7 @@ def poll_job_states(jobs: List[Dict[str, Any]]) -> None:
     if not all_ids:
         return
     result = subprocess.run(
-        ["squeue", "-j", ",".join(all_ids), "-h", "-o", "%i %T"],
+        ["squeue", "-r", "-j", ",".join(all_ids), "-h", "-o", "%i %T"],
         capture_output=True, text=True
     )
     states: Dict[str, str] = {}
@@ -1381,79 +1381,116 @@ def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
                              project_root: Path, selected: List[Dict[str, Any]],
                              run_root: Path, max_concurrent: int = 0
                              ) -> List[Tuple[str, bool]]:
-    """Submit all tests concurrently and display a live dashboard."""
+    """Submit all tests concurrently using a SLURM job array for builds."""
     run_root.mkdir(parents=True, exist_ok=True)
     jobs: List[Dict[str, Any]] = []
 
-    for test in selected:
+    # Prepare all jobs and build commands
+    build_scripts: List[str] = []
+    for index, test in enumerate(selected):
         artifact = run_root / str(test["id"])
         artifact.mkdir(parents=True, exist_ok=True)
-        jobs.append({
+        test_config = test["config"]
+        test_root = test["project_root"]
+        build = provider_config(test_config, test, "build", test_config.get("build", {}))
+        result = prepare_slurm_commands(test_config, args, test_root, test, artifact, build)
+        job_entry: Dict[str, Any] = {
             "test": test,
             "artifact": artifact,
+            "index": index,
             "build_job_id": "",
             "run_job_id": "",
             "status": STATUS_PENDING,
             "start_time": time.time(),
-        })
-
-    # Submit jobs (respecting concurrency limit)
-    submitted_count = 0
-    for job in jobs:
-        if max_concurrent > 0 and submitted_count >= max_concurrent:
-            break
-        test = job["test"]
-        test_config = test["config"]
-        test_root = test["project_root"]
-        build = provider_config(test_config, test, "build", test_config.get("build", {}))
-        build_id, run_id, error = submit_test_jobs(
-            test_config, args, test_root, test, job["artifact"], build
-        )
-        if error:
-            job["status"] = STATUS_SUBMIT_ERR
+            "run_job_cmd": None,
+        }
+        if result is None:
+            job_entry["status"] = STATUS_SUBMIT_ERR
         else:
-            job["build_job_id"] = build_id
-            job["run_job_id"] = run_id
-            job["status"] = STATUS_QUEUED
-            job["start_time"] = time.time()
-        submitted_count += 1
+            build_job_cmd, run_job_cmd, binary, build_stderr, stdout_path = result
+            job_entry["run_job_cmd"] = run_job_cmd
+            # Extract the --wrap content from the build command
+            wrap_idx = build_job_cmd.index("--wrap")
+            build_scripts.append(build_job_cmd[wrap_idx + 1])
+        jobs.append(job_entry)
 
-    # Initial dashboard draw
+    # Write dispatch script for the array job
+    dispatch_script = run_root / "thunder_build_dispatch.sh"
+    script_lines = ["#!/bin/bash", "set -euo pipefail", "case $SLURM_ARRAY_TASK_ID in"]
+    for index, script in enumerate(build_scripts):
+        escaped = script.replace("'", "'\\''")
+        script_lines.append(f"  {index}) eval '{escaped}' ;;")
+    script_lines.append("  *) echo 'Invalid array index'; exit 1 ;;")
+    script_lines.append("esac")
+    dispatch_script.write_text("\n".join(script_lines) + "\n", encoding="utf-8")
+    dispatch_script.chmod(0o755)
+
+    # Determine partition
+    partition_args: List[str] = []
+    if args.partition:
+        partition_args.append(f"--partition={args.partition}")
+
+    # Submit build array job
+    num_tasks = len(build_scripts)
+    if num_tasks == 0:
+        draw_dashboard(jobs, first_draw=True)
+        return [(str(j["test"]["id"]), False) for j in jobs]
+
+    array_spec = f"0-{num_tasks - 1}"
+    if max_concurrent > 0:
+        array_spec += f"%{max_concurrent}"
+
+    compile_jobs = args.compile_jobs
+    build_array_cmd = [
+        "sbatch",
+        f"--array={array_spec}",
+        f"--job-name=thunder_build",
+        f"--chdir={project_root}",
+        f"--output={run_root}/%a_build.out",
+        f"--error={run_root}/%a_build.err",
+        f"--ntasks={compile_jobs}",
+        "--time=01:00:00",
+        *partition_args,
+        str(dispatch_script),
+    ]
+
+    env = os.environ.copy()
+    rc, array_job_id = sbatch_submit(build_array_cmd, project_root, env)
+    if rc != 0 or not array_job_id:
+        for job in jobs:
+            if job["status"] != STATUS_SUBMIT_ERR:
+                job["status"] = STATUS_SUBMIT_ERR
+        draw_dashboard(jobs, first_draw=True)
+        return [(str(j["test"]["id"]), False) for j in jobs]
+
+    # Set build job IDs and submit run jobs with dependency on array tasks
+    start_time = time.time()
+    for job in jobs:
+        if job["status"] == STATUS_SUBMIT_ERR:
+            continue
+        idx = job["index"]
+        task_job_id = f"{array_job_id}_{idx}"
+        job["build_job_id"] = task_job_id
+        job["status"] = STATUS_QUEUED
+        job["start_time"] = start_time
+
+        run_job_cmd = job["run_job_cmd"]
+        if run_job_cmd:
+            run_job_cmd.insert(1, f"--dependency=afterok:{task_job_id}")
+            test_env = job["test"].get("_environment", env)
+            rc2, run_job_id = sbatch_submit(run_job_cmd, project_root, test_env)
+            if rc2 != 0 or not run_job_id:
+                job["status"] = STATUS_SUBMIT_ERR
+            else:
+                job["run_job_id"] = run_job_id
+
+    # Dashboard poll loop
     draw_dashboard(jobs, first_draw=True)
-
-    # Poll loop
     while True:
         time.sleep(3)
         poll_job_states(jobs)
         run_checks_for_jobs(jobs, config, args)
-
-        # Submit more jobs if throttled
-        if max_concurrent > 0:
-            active = sum(1 for j in jobs if j["status"] not in TERMINAL_STATES
-                         and j["status"] != STATUS_PENDING)
-            for job in jobs:
-                if active >= max_concurrent:
-                    break
-                if job["status"] != STATUS_PENDING:
-                    continue
-                test = job["test"]
-                test_config = test["config"]
-                test_root = test["project_root"]
-                build = provider_config(test_config, test, "build", test_config.get("build", {}))
-                build_id, run_id, error = submit_test_jobs(
-                    test_config, args, test_root, test, job["artifact"], build
-                )
-                if error:
-                    job["status"] = STATUS_SUBMIT_ERR
-                else:
-                    job["build_job_id"] = build_id
-                    job["run_job_id"] = run_id
-                    job["status"] = STATUS_QUEUED
-                    job["start_time"] = time.time()
-                active += 1
-
         draw_dashboard(jobs)
-
         if all(j["status"] in TERMINAL_STATES for j in jobs):
             break
 
