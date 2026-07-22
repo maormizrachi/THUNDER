@@ -298,6 +298,25 @@ def load_contexts(config: Dict[str, Any], config_path: Path,
         child_path = child_path.resolve()
         child_config = load_json(child_path)
         validate_config(child_config, child_path)
+        child_project_root = resolve_project_root(child_config, child_path)
+        # Apply parent-declared option_overrides to child's option defaults
+        if isinstance(subproject, dict):
+            overrides = subproject.get("option_overrides", {})
+            if overrides:
+                for option in child_config.get("options", []):
+                    dest = option.get("dest", "")
+                    if dest in overrides:
+                        raw = str(overrides[dest])
+                        option["default"] = replace_placeholders(
+                            raw, {"project_root": str(project_root)}
+                        )
+        # Resolve {project_root} in child option defaults using child's project root
+        for option in child_config.get("options", []):
+            default = option.get("default")
+            if isinstance(default, str) and "{project_root}" in default:
+                option["default"] = replace_placeholders(
+                    default, {"project_root": str(child_project_root)}
+                )
         contexts.extend(load_contexts(child_config, child_path, subproject_name, visited.copy()))
     return contexts
 
