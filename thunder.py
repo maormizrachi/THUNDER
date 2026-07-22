@@ -306,8 +306,9 @@ def placeholders(project_root: Path, build_dir: Path, test: Dict[str, Any],
     return values
 
 
-def cmake_arguments(config: Dict[str, Any], args: argparse.Namespace) -> List[str]:
-    result = [str(item) for item in config.get("build", {}).get("configure_args", [])]
+def cmake_arguments(config: Dict[str, Any], args: argparse.Namespace,
+                    build: Dict[str, Any]) -> List[str]:
+    result = [str(item) for item in build.get("configure_args", [])]
     for option in config_options(config):
         destination = option_dest(option)
         value = getattr(args, destination, option.get("default"))
@@ -381,7 +382,7 @@ def configure_and_build(config: Dict[str, Any], args: argparse.Namespace,
     build_directory.mkdir(parents=True, exist_ok=True)
     base_placeholders = {"project_root": project_root, "build_dir": build_directory, "nproc": args.nproc}
     configure = command_with_placeholders(build.get("configure_command", []), base_placeholders)
-    configure.extend(cmake_arguments(config, args))
+    configure.extend(cmake_arguments(config, args, build))
     if not configure:
         raise ThunderError("build.configure_command must be configured")
     if args.dry_run:
