@@ -106,6 +106,12 @@
       },
       "additionalProperties": false
     },
+    "builds": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/build"
+      }
+    },
     "run": {
       "type": "object",
       "properties": {
@@ -129,6 +135,12 @@
         }
       },
       "additionalProperties": false
+    },
+    "runs": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/run"
+      }
     },
     "checks": {
       "type": "object",
@@ -157,6 +169,80 @@
       "additionalProperties": {
         "type": "string"
       }
+    }
+  },
+  "$defs": {
+    "build": {
+      "type": "object",
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "grouped",
+            "per_test"
+          ]
+        },
+        "build_dir": {
+          "type": "string"
+        },
+        "configure_command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "build_command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "binary": {
+          "type": "string"
+        },
+        "configure_args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "run": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "direct",
+            "slurm"
+          ]
+        },
+        "default_command": {
+          "type": "string"
+        },
+        "binary_environment": {
+          "type": [
+            "string",
+            "object"
+          ]
+        },
+        "timeout": {
+          "type": [
+            "number",
+            "string"
+          ]
+        }
+      },
+      "additionalProperties": false
     }
   },
   "additionalProperties": false

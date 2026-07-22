@@ -290,6 +290,7 @@ def placeholders(project_root: Path, build_dir: Path, test: Dict[str, Any],
         "test_dir": test["directory"],
         "metadata": test["metadata"],
         "test_id": test["id"],
+        "build_id": test["info"].get("BUILD_ID", test["relative"].split("/")[-1]),
         "build_target": info.get("BUILD_TARGET", test["directory"].name),
         "build_test_name": info.get("BUILD_TEST_NAME", info.get("BUILD_TARGET", test["directory"].name)),
         "binary": binary,
@@ -496,16 +497,16 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
         return False
 
     info = test["info"]
+    run = provider_config(config, test, "run", config.get("run", {}))
     run_command = info.get("RUN_COMMAND")
     if run_command is None:
-        run_command = config.get("run", {}).get("default_command", "{binary}")
+        run_command = run.get("default_command", "{binary}")
     mapping = placeholders(project_root, grouped_binary_root, test, binary, args)
     command = shell_command(run_command, mapping)
     run_arguments = info.get("RUN_ARGS")
     if run_arguments:
         command += " " + " ".join(shlex.quote(item) for item in as_list(run_arguments))
     environment = os.environ.copy()
-    run = provider_config(config, test, "run", config.get("run", {}))
     binary_environment = run.get("binary_environment", "THUNDER_BIN")
     if isinstance(binary_environment, dict):
         binary_variable = str(binary_environment.get(test.get("provider"), "THUNDER_BIN"))
