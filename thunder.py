@@ -33,6 +33,19 @@ def load_json(path: Path) -> Dict[str, Any]:
     return value
 
 
+def validate_config(config: Dict[str, Any], config_path: Path) -> None:
+    if config.get("schema_version") != 1:
+        raise ThunderError(f"{config_path}: schema_version must be 1")
+    if not isinstance(config.get("project_root"), str):
+        raise ThunderError(f"{config_path}: project_root must be a string")
+    discovery = config.get("discovery")
+    if not isinstance(discovery, dict) or not discovery.get("test_roots"):
+        raise ThunderError(f"{config_path}: discovery.test_roots must be configured")
+    build = config.get("build") or next(iter((config.get("builds") or {}).values()), None)
+    if not isinstance(build, dict):
+        raise ThunderError(f"{config_path}: build or builds must be configured")
+
+
 def parse_scalar(raw_value: str) -> Any:
     value = raw_value.strip()
     if not value:
@@ -315,23 +328,29 @@ def cmake_arguments(config: Dict[str, Any], args: argparse.Namespace,
         if value is None:
             continue
         mapping = option.get("cmake")
-        if not mapping:
-            continue
-        mappings = mapping.items() if isinstance(mapping, dict) else mapping
-        if isinstance(mapping, dict):
-            mappings = mapping.items()
-        for key, mapped_value in mappings:
-            if isinstance(mapped_value, bool):
-                mapped_value = "ON" if mapped_value else "OFF"
-            text = str(mapped_value)
-            if "{value}" in text:
-                text = text.replace("{value}", str(value))
-            elif option.get("type") == "bool":
-                if not as_bool(value):
-                    continue
-            else:
-                text = str(value)
-            result.append(f"-D{key}={text}")
+        if mapping:
+            mappings = mapping.items() if isinstance(mapping, dict) else mapping
+            if isinstance(mapping, dict):
+                mappings = mapping.items()
+            for key, mapped_value in mappings:
+                if isinstance(mapped_value, bool):
+                    mapped_value = "ON" if mapped_value else "OFF"
+                text = str(mapped_value)
+                if "{value}" in text:
+                    text = text.replace("{value}", str(value))
+                elif option.get("type") == "bool":
+                    if not as_bool(value):
+                        continue
+                else:
+                    text = str(value)
+                argument = f"-D{key}={text}"
+                if argument not in result:
+                    result.append(argument)
+        mode_mapping = option.get("mode_cmake", {})
+        if isinstance(mode_mapping, dict) and args.mode in mode_mapping:
+            argument = "-D" + str(mode_mapping[args.mode])
+            if argument not in result:
+                result.append(argument)
     return result
 
 
@@ -456,9 +475,14 @@ def run_check(config: Dict[str, Any], test: Dict[str, Any], artifact: Path,
     if not check_library:
         return False, "CHECK_FUNCTION configured but checks.library is missing"
     library = (project_root / str(check_library)).resolve()
+    run_directory = test.get("run_directory")
+    if run_directory is None and test["info"].get("RUN_DIR_REL"):
+        run_directory = (project_root / str(test["info"]["RUN_DIR_REL"])).resolve()
+    if run_directory is None:
+        run_directory = test["directory"]
     command = (
         f"source {shlex.quote(str(library))}; "
-        f"if {check} {shlex.quote(str(test.get('run_directory', test['directory'])))} 0 "
+        f"if {check} {shlex.quote(str(run_directory))} 0 "
         f"{shlex.quote(str(artifact / 'run.stdout.log'))} "
         f"{shlex.quote(str(artifact / 'run.stderr.log'))}; then rc=0; "
         f"else rc=$?; fi; "
@@ -466,11 +490,12 @@ def run_check(config: Dict[str, Any], test: Dict[str, Any], artifact: Path,
     )
     check_stdout = artifact / "check.stdout.log"
     check_stderr = artifact / "check.stderr.log"
-    result = subprocess.run(
-        ["bash", "-lc", command], cwd=str(project_root),
-        stdout=check_stdout.open("w", encoding="utf-8"),
-        stderr=check_stderr.open("w", encoding="utf-8"),
-    )
+    with check_stdout.open("w", encoding="utf-8") as stdout_stream:
+        with check_stderr.open("w", encoding="utf-8") as stderr_stream:
+            result = subprocess.run(
+                ["bash", "-lc", command], cwd=str(project_root),
+                stdout=stdout_stream, stderr=stderr_stream,
+            )
     message = ""
     for line in check_stdout.read_text(encoding="utf-8").splitlines():
         if line.startswith("__THUNDER_CHECK_MSG__"):
@@ -610,6 +635,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bootstrap_args, _ = bootstrap.parse_known_args(argv)
     config_path = Path(bootstrap_args.config).expanduser().resolve()
     config = load_json(config_path)
+    validate_config(config, config_path)
     parser = build_parser(config, config_path)
     args = parser.parse_args(argv)
     for option in config_options(config):
@@ -617,6 +643,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if mode_when_true and as_bool(getattr(args, option_dest(option), False)):
             if args.mode == str(config.get("defaults", {}).get("mode", "all")):
                 args.mode = str(mode_when_true)
+    mode_profiles = config.get("mode_profiles", {})
+    if hasattr(args, "profile") and getattr(args, "profile") is None:
+        args.profile = mode_profiles.get(args.mode, "Release")
     project_root = resolve_project_root(config, config_path)
     tests = discover_tests(config, project_root)
 

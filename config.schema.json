@@ -169,6 +169,15 @@
       "additionalProperties": {
         "type": "string"
       }
+    },
+    "defaults": {
+      "type": "object"
+    },
+    "mode_profiles": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
     }
   },
   "$defs": {
