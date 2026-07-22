@@ -218,11 +218,16 @@ generated help output.
 2. It recursively discovers every configured directory containing
    `REGRESSION_INFO`.
 3. It filters the discovered tests by `--mode` and `--test`.
-4. It configures and builds the selected targets.
-5. It runs each test directly or through SLURM.
-6. It invokes the configured check function.
-7. It writes logs, exit codes, check results, and a summary below
+4. For SLURM tests, it submits one job per selected test. The job performs
+   configuration, compilation, and execution on the compute node.
+5. After the job completes, THUNDER invokes the configured check function and
+   writes the result.
+6. It writes logs, exit codes, check results, and a summary below
    `regression_results/<timestamp>/`.
+
+This keeps compilation and test execution off login/gate nodes. `--local` is
+an explicit development override that performs the build and run locally.
+`--list-tests` and `--dry-run` do not submit jobs.
 
 Use `--dry-run` first when adding or changing a test. It exposes the exact
 resolved CMake, build, run, and SLURM commands without changing build or test

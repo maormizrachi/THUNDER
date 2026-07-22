@@ -539,6 +539,56 @@ def per_test_build(config: Dict[str, Any], args: argparse.Namespace, project_roo
     return result.returncode == 0, binary
 
 
+def build_plan(config: Dict[str, Any], args: argparse.Namespace, project_root: Path,
+               test: Dict[str, Any], build: Dict[str, Any]) -> Tuple[List[str], List[str], Path]:
+    build_directory = (project_root / str(build.get("build_dir", "build_regression"))).resolve()
+    binary_template = str(build.get("binary", "{build_dir}/examples/{build_target}"))
+    mapping = placeholders(
+        project_root, build_directory, test, Path(binary_template), args
+    )
+    binary = Path(replace_placeholders(binary_template, mapping)).expanduser()
+    if str(build.get("mode", "grouped")) == "grouped":
+        configure_command = command_with_placeholders(
+            build.get("configure_command", []),
+            {"project_root": project_root, "build_dir": build_directory, "nproc": args.nproc},
+        )
+        configure_command.extend(cmake_arguments(config, args, build))
+        build_command = command_with_placeholders(
+            build.get("build_command", []),
+            {"project_root": project_root, "build_dir": build_directory, "nproc": args.nproc},
+        )
+        build_command.extend([
+            "--target",
+            str(test["info"].get("BUILD_TARGET", test["directory"].name)),
+        ])
+        return configure_command, build_command, binary
+
+    build_command = command_with_placeholders(build.get("command", []), mapping)
+    build_command.extend(as_list(test["info"].get("BUILD_ARGS", "")))
+    return [], build_command, binary
+
+
+def run_build_plan(configure_command: List[str], build_command: List[str],
+                   project_root: Path, artifact: Path, args: argparse.Namespace) -> bool:
+    build_stdout = artifact / "build.stdout.log"
+    build_stderr = artifact / "build.stderr.log"
+    with build_stdout.open("w", encoding="utf-8") as stdout_stream:
+        with build_stderr.open("w", encoding="utf-8") as stderr_stream:
+            for command in [configure_command, build_command]:
+                if not command:
+                    continue
+                print_command("build", command, args.verbose)
+                result = subprocess.run(
+                    command, cwd=str(project_root),
+                    stdout=stdout_stream, stderr=stderr_stream,
+                )
+                if result.returncode != 0:
+                    (artifact / "build_status.txt").write_text("1\n", encoding="utf-8")
+                    return False
+    (artifact / "build_status.txt").write_text("0\n", encoding="utf-8")
+    return True
+
+
 def latest_artifact(artifact_root: Path, test_id: str) -> Optional[Path]:
     candidates = sorted(
         (path / test_id for path in artifact_root.iterdir() if path.is_dir()
@@ -594,24 +644,29 @@ def run_check(config: Dict[str, Any], test: Dict[str, Any], artifact: Path,
 def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Path,
              test: Dict[str, Any], artifact: Path, grouped_binary_root: Path,
              build: Dict[str, Any]) -> bool:
-    mode = str(build.get("mode", "grouped"))
-    if mode == "per_test":
-        built, binary = per_test_build(config, args, project_root, test, build)
-        if not built:
-            (artifact / "build_status.txt").write_text("1\n", encoding="utf-8")
+    info = test["info"]
+    run = provider_config(config, test, "run", config.get("run", {}))
+    run_mode = str(metadata_value(info, "RUN_MODE", args.mode, run.get("mode", "direct")))
+    if as_bool(run.get("force_slurm", False)):
+        run_mode = "slurm"
+    if args.local:
+        run_mode = "direct"
+    configure_command, build_command, binary = build_plan(
+        config, args, project_root, test, build
+    )
+    if args.dry_run:
+        for build_step in [configure_command, build_command]:
+            if build_step:
+                print_command("build", build_step, args.verbose)
+    if run_mode != "slurm" and not args.dry_run:
+        if not run_build_plan(
+            configure_command, build_command, project_root, artifact, args
+        ):
             return False
-    else:
-        binary_template = str(build.get("binary", "{build_dir}/examples/{build_target}"))
-        binary = Path(replace_placeholders(binary_template, placeholders(
-            project_root, grouped_binary_root, test, Path(binary_template), args
-        ))).expanduser()
-    (artifact / "build_status.txt").write_text("0\n", encoding="utf-8")
     if not args.dry_run and not binary.exists():
         (artifact / "run_detail.txt").write_text(f"Binary not found: {binary}\n", encoding="utf-8")
         return False
 
-    info = test["info"]
-    run = provider_config(config, test, "run", config.get("run", {}))
     run_command = metadata_value(info, "RUN_COMMAND", args.mode)
     if run_command is None:
         run_command = run.get("default_command", "{binary}")
@@ -634,7 +689,7 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
     environment["THUNDER_TEST_DIR"] = str(test["directory"])
     task_count = metadata_value(
         info, "SLURM_NTASKS", args.mode,
-        metadata_value(info, "MPI_NP", args.mode, None),
+        metadata_value(info, "MPI_NP", args.mode, run.get("tasks")),
     )
     if task_count:
         environment["SLURM_NTASKS"] = str(task_count)
@@ -646,7 +701,6 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
     stderr_path = artifact / "run.stderr.log"
     start_epoch = int(time.time())
     (artifact / "run_start_epoch.txt").write_text(f"{start_epoch}\n", encoding="utf-8")
-    run_mode = str(metadata_value(info, "RUN_MODE", args.mode, run.get("mode", "direct")))
     timeout_value = float(metadata_value(info, "TIMEOUT", args.mode, run.get("timeout", 3600)))
     run_directory = test["directory"]
     if info.get("RUN_DIR_REL"):
@@ -657,8 +711,6 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
         )
         return False
     test["run_directory"] = run_directory
-    if args.local:
-        run_mode = "direct"
     if args.dry_run and run_mode != "slurm":
         print(f"run {test['id']}: {command}")
         return True
@@ -694,7 +746,7 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
         )
         task_count = metadata_value(
             info, "SLURM_NTASKS", args.mode,
-            metadata_value(info, "MPI_NP", args.mode, None),
+            metadata_value(info, "MPI_NP", args.mode, run.get("tasks")),
         )
         if task_count and not has_ntasks_argument:
             slurm_command.append(f"--ntasks={task_count}")
@@ -707,7 +759,43 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
         if as_bool(metadata_value(info, "SLURM_EXCLUSIVE", args.mode, False)):
             slurm_command.append("--exclusive")
         slurm_command.extend(extra_slurm_args)
-        wrapped = f"export {binary_variable}={shlex.quote(str(binary))}; {command}"
+        build_stdout = artifact / "build.stdout.log"
+        build_stderr = artifact / "build.stderr.log"
+        build_steps = [
+            f"if ! {command_text(build_step)} >>{shlex.quote(str(build_stdout))} "
+            f"2>>{shlex.quote(str(build_stderr))}; then "
+            f"echo 1 >{shlex.quote(str(artifact / 'build_status.txt'))}; exit 1; fi"
+            for build_step in [configure_command, build_command]
+            if build_step
+        ]
+        export_lines = [
+            f"export {binary_variable}={shlex.quote(str(binary))}",
+            f"export THUNDER_BIN={shlex.quote(str(binary))}",
+            f"export RICH_BIN={shlex.quote(str(binary))}",
+            f"export STORM_BIN={shlex.quote(str(binary))}",
+        ]
+        for key, value in environment.items():
+            if key in config.get("environment", {}) or key in {"SLURM_NTASKS", "MPI_NP"}:
+                export_lines.append(f"export {key}={shlex.quote(str(value))}")
+        run_steps = [
+            f"test -x {shlex.quote(str(binary))}",
+            f"echo 0 >{shlex.quote(str(artifact / 'build_status.txt'))}",
+            f"cd {shlex.quote(str(run_directory))}",
+            "set +e",
+            f"{command} >{shlex.quote(str(stdout_path))} 2>{shlex.quote(str(stderr_path))}",
+            "rc=$?",
+            f"echo \"$rc\" >{shlex.quote(str(artifact / 'run_exit_code.txt'))}",
+            f"echo \"$(date +%s)\" >{shlex.quote(str(artifact / 'run_end_epoch.txt'))}",
+            "set -e",
+            "exit \"$rc\"",
+        ]
+        wrapped = "; ".join([
+            "set -euo pipefail",
+            f"cd {shlex.quote(str(project_root))}",
+            *export_lines,
+            *build_steps,
+            *run_steps,
+        ])
         slurm_command.extend(["--wrap", wrapped])
         print_command("run", slurm_command, args.verbose)
         if args.dry_run:
@@ -801,25 +889,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         artifact_root = project_root / artifact_root
     run_root = artifact_root / time.strftime("%Y%m%d_%H%M%S")
     run_root.mkdir(parents=True, exist_ok=True)
-    grouped_binary_roots: Dict[str, Path] = {}
-    build_groups: Dict[str, List[Dict[str, Any]]] = {}
-    for test in selected:
-        test_config = test["config"]
-        build = provider_config(test_config, test, "build", test_config.get("build", {}))
-        if build.get("mode", "grouped") != "grouped":
-            continue
-        group_key = str(test["config_path"])
-        build_groups.setdefault(group_key, []).append(test)
-    for group_key, group_tests in build_groups.items():
-        first_test = group_tests[0]
-        test_config = first_test["config"]
-        test_root = first_test["project_root"]
-        build = provider_config(test_config, first_test, "build", test_config.get("build", {}))
-        if not configure_and_build(test_config, args, test_root, group_tests, build):
-            return 1
-        grouped_binary_roots[group_key] = (test_root / str(
-            build.get("build_dir", "build_regression")
-        )).resolve()
     results: List[Tuple[str, bool]] = []
     for test in selected:
         artifact = run_root / str(test["id"])
@@ -827,9 +896,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         test_config = test["config"]
         test_root = test["project_root"]
         build = provider_config(test_config, test, "build", test_config.get("build", {}))
-        grouped_binary_root = grouped_binary_roots.get(str(test["config_path"]), test_root)
         passed = run_test(
-            test_config, args, test_root, test, artifact, grouped_binary_root, build
+            test_config, args, test_root, test, artifact, test_root, build
         )
         results.append((str(test["id"]), passed))
         status = "DRY-RUN" if args.dry_run else ("PASS" if passed else "FAIL")

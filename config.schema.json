@@ -146,6 +146,12 @@
             "slurm"
           ]
         },
+        "force_slurm": {
+          "type": "boolean"
+        },
+        "tasks": {
+          "type": "integer"
+        },
         "default_command": {
           "type": "string"
         },
@@ -259,6 +265,12 @@
             "direct",
             "slurm"
           ]
+        },
+        "force_slurm": {
+          "type": "boolean"
+        },
+        "tasks": {
+          "type": "integer"
         },
         "default_command": {
           "type": "string"
