@@ -199,7 +199,7 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
                         help="THUNDER project config.json path")
     parser.add_argument("--list-tests", action="store_true", help="List discovered tests and exit")
     parser.add_argument("--test", action="append", help="Run only this test; repeatable")
-    parser.add_argument("--mode", choices=["serial", "mpi", "all", "serial_then_mpi"],
+    parser.add_argument("--mode", choices=["serial", "mpi", "all", "serial_then_mpi", "mpi_then_serial"],
                         default=str(defaults.get("mode", "all")),
                         help="Filter tests by TAGS")
     parser.add_argument("--nproc", type=int, default=os.cpu_count() or 1,
@@ -1589,7 +1589,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         template = mode_profiles.get(mode, "Release")
         return replace_placeholders(str(template), arg_placeholders)
 
-    profile_mode = "mpi" if args.mode == "serial_then_mpi" else args.mode
+    profile_mode = "mpi" if args.mode in ("serial_then_mpi", "mpi_then_serial") else args.mode
     for profile_dest in ("profile", "config"):
         if not hasattr(args, profile_dest) or getattr(args, profile_dest) is None:
             setattr(args, profile_dest, resolve_profile(profile_mode))
@@ -1611,8 +1611,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         list_tests(tests)
         return 0
     if args.recheck:
-        if args.mode == "serial_then_mpi":
-            raise ThunderError("--recheck cannot be combined with --mode serial_then_mpi")
+        if args.mode in ("serial_then_mpi", "mpi_then_serial"):
+            raise ThunderError("--recheck cannot be combined with --mode serial_then_mpi / mpi_then_serial")
         selected = selected_tests(tests, args, config)
         if not selected:
             raise ThunderError("No tests selected")
@@ -1641,7 +1641,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         artifact_root = project_root / artifact_root
     run_root = artifact_root / time.strftime("%Y%m%d_%H%M%S")
     phase_results: List[Tuple[str, bool]] = []
-    phases = ["serial", "mpi"] if args.mode == "serial_then_mpi" else [args.mode]
+    if args.mode == "serial_then_mpi":
+        phases = ["serial", "mpi"]
+    elif args.mode == "mpi_then_serial":
+        phases = ["mpi", "serial"]
+    else:
+        phases = [args.mode]
     use_sequential = args.no_concurrent or args.sequential or args.local or args.dry_run
     for phase in phases:
         args.mode = phase
