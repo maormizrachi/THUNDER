@@ -678,9 +678,9 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
             configure_command, build_command, project_root, artifact, args
         ):
             return False
-    if not args.dry_run and not binary.exists():
-        (artifact / "run_detail.txt").write_text(f"Binary not found: {binary}\n", encoding="utf-8")
-        return False
+        if not binary.exists():
+            (artifact / "run_detail.txt").write_text(f"Binary not found: {binary}\n", encoding="utf-8")
+            return False
 
     run_command = metadata_value(info, "RUN_COMMAND", args.mode)
     if run_command is None:
@@ -845,12 +845,37 @@ def list_tests(tests: Iterable[Dict[str, Any]]) -> None:
         print(f"{test['id']}\t{tags}\t{test['directory']}\t{test['metadata']}")
 
 
-def format_result(test_id: str, passed: bool, dry_run: bool = False) -> str:
+def failure_reason(artifact: Path) -> Tuple[str, str]:
+    """Return (reason, log_path) explaining why a test failed."""
+    detail = artifact / "run_detail.txt"
+    if detail.exists():
+        text = detail.read_text(encoding="utf-8").strip()
+        if "Binary not found" in text:
+            return "build error (binary not found)", str(detail)
+    build_status = artifact / "build_status.txt"
+    if build_status.exists() and build_status.read_text(encoding="utf-8").strip() != "0":
+        stderr_log = artifact / "build.stderr.log"
+        return "build error", str(stderr_log if stderr_log.exists() else build_status)
+    run_exit = artifact / "run_exit_code.txt"
+    if run_exit.exists() and run_exit.read_text(encoding="utf-8").strip() != "0":
+        stderr_log = artifact / "run.stderr.log"
+        stdout_log = artifact / "run.stdout.log"
+        return "runtime error", str(stderr_log if stderr_log.exists() else stdout_log)
+    check_result = artifact / "check_result.txt"
+    if check_result.exists() and not check_result.read_text(encoding="utf-8").startswith("PASS"):
+        check_log = artifact / "check.stdout.log"
+        return "check failed", str(check_log if check_log.exists() else check_result)
+    return "unknown", str(artifact)
+
+
+def format_result(test_id: str, passed: bool, artifact: Optional[Path] = None,
+                  dry_run: bool = False) -> str:
     if dry_run:
         return f"  {test_id}: DRY-RUN"
     if passed:
         return f"  \033[32m✓\033[0m {test_id}: PASS"
-    return f"  \033[31m✗\033[0m {test_id}: FAIL"
+    reason, log_path = failure_reason(artifact) if artifact else ("unknown", "")
+    return f"  \033[31m✗\033[0m {test_id}: FAIL ({reason})\n    \033[2m→ {log_path}\033[0m"
 
 
 def execute_selected_tests(config: Dict[str, Any], args: argparse.Namespace,
@@ -871,7 +896,7 @@ def execute_selected_tests(config: Dict[str, Any], args: argparse.Namespace,
             test_config, args, test_root, test, artifact, test_root, build
         )
         results.append((str(test["id"]), passed))
-        print(f"\r\033[K{format_result(str(test['id']), passed, args.dry_run)}")
+        print(f"\r\033[K{format_result(str(test['id']), passed, artifact, args.dry_run)}")
     (run_root / "summary.txt").write_text(
         "\n".join(f"{name}\t{'PASS' if passed else 'FAIL'}" for name, passed in results) + "\n",
         encoding="utf-8",
