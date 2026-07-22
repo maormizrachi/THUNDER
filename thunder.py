@@ -669,7 +669,8 @@ def sbatch_submit(command: List[str], cwd: Path, env: Dict[str, str]) -> Tuple[i
     return (0, job_id) if job_id else (1, "")
 
 
-def wait_for_job(job_id: str, test_id: str, status_label: str) -> int:
+def wait_for_job(job_id: str, test_id: str, status_label: str,
+                 log_path: str = "") -> int:
     """Poll a SLURM job until it finishes. Returns exit code."""
     shown_running = False
     while True:
@@ -683,7 +684,8 @@ def wait_for_job(job_id: str, test_id: str, status_label: str) -> int:
                                   "NODE_FAIL", "PREEMPTED", "OUT_OF_MEMORY"):
             break
         if state == "RUNNING" and not shown_running:
-            print_status(test_id, f"{status_label}...")
+            suffix = f"  \033[2m→ {log_path}\033[0m" if log_path else ""
+            print_status(test_id, f"{status_label}...{suffix}")
             shown_running = True
     exit_result = subprocess.run(
         ["sacct", "-j", job_id, "--format=ExitCode", "-n", "-P", "--noconvert"],
@@ -894,7 +896,8 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
             return False
 
         # Wait for build
-        build_rc = wait_for_job(build_job_id, str(test["id"]), "Building")
+        build_rc = wait_for_job(build_job_id, str(test["id"]), "Building",
+                                str(build_stderr))
         if build_rc != 0:
             (artifact / "build_status.txt").write_text("1\n", encoding="utf-8")
             return False
@@ -907,7 +910,8 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
             return False
 
         # Wait for run
-        return_code = wait_for_job(run_job_id, str(test["id"]), "Running")
+        return_code = wait_for_job(run_job_id, str(test["id"]), "Running",
+                                   str(stdout_path))
     else:
         print_status(str(test["id"]), "Running...")
         print_command("run", ["bash", "-lc", command], args.verbose)
