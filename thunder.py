@@ -964,15 +964,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.mode == str(config.get("defaults", {}).get("mode", "all")):
                 args.mode = str(mode_when_true)
     mode_profiles = config.get("mode_profiles", {})
-    profile_explicit = any(
-        option_dest(option) in {"profile", "config"} and
-        getattr(args, option_dest(option), None) is not None
-        for option in config_options(parser_config)
-    )
+    arg_placeholders = {k: str(v) for k, v in vars(args).items()
+                        if v is not None and not isinstance(v, (list, dict))}
+
+    def resolve_profile(mode: str) -> str:
+        template = mode_profiles.get(mode, "Release")
+        return replace_placeholders(str(template), arg_placeholders)
+
+    profile_mode = "mpi" if args.mode == "serial_then_mpi" else args.mode
     for profile_dest in ("profile", "config"):
-        if hasattr(args, profile_dest) and getattr(args, profile_dest) is None:
-            profile_mode = "mpi" if args.mode == "serial_then_mpi" else args.mode
-            setattr(args, profile_dest, mode_profiles.get(profile_mode, "Release"))
+        if not hasattr(args, profile_dest) or getattr(args, profile_dest) is None:
+            setattr(args, profile_dest, resolve_profile(profile_mode))
     project_root = resolve_project_root(config, config_path)
     if args.clean_results:
         artifact_root = Path(args.artifact_dir or config.get("artifact_root", "regression_results"))
@@ -1024,10 +1026,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     phases = ["serial", "mpi"] if args.mode == "serial_then_mpi" else [args.mode]
     for phase in phases:
         args.mode = phase
-        if not profile_explicit:
-            for profile_dest in ("profile", "config"):
-                if hasattr(args, profile_dest):
-                    setattr(args, profile_dest, mode_profiles.get(phase, "Release"))
+        for profile_dest in ("profile", "config"):
+            if hasattr(args, profile_dest):
+                setattr(args, profile_dest, resolve_profile(phase))
         selected = selected_tests(
             tests, args, config, strict_mode=len(phases) == 1
         )
