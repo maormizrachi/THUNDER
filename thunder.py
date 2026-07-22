@@ -1205,6 +1205,8 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
     test["_environment"] = environment
     test["_build_stderr"] = str(build_stderr)
     test["_stdout_path"] = str(stdout_path)
+    test["_run_cores"] = int(task_count) if task_count else 1
+    test["_run_nodes"] = int(node_count) if node_count else 0
     return build_job_cmd, run_job_cmd, binary, build_stderr, stdout_path
 
 
@@ -1343,15 +1345,23 @@ def draw_dashboard(jobs: List[Dict[str, Any]], first_draw: bool = False) -> int:
     col_test = 30
     col_status = 18
     col_time = 9
+    col_cores = 5
+    col_nodes = 5
+    has_mpi = any(job.get("nodes", 0) > 0 for job in jobs)
     total_lines = len(jobs) + 3
 
     if not first_draw:
         sys.stdout.write(f"\033[{total_lines}A")
 
-    header = f"  {'Test':<{col_test}} {'Status':<{col_status}} {'Time':<{col_time}} Log"
-    separator = f"  {'─' * col_test} {'─' * col_status} {'─' * col_time} {'─' * 20}"
+    header = f"  {'Test':<{col_test}} {'Status':<{col_status}} {'Time':<{col_time}} {'Cores':<{col_cores}}"
+    sep = f"  {'─' * col_test} {'─' * col_status} {'─' * col_time} {'─' * col_cores}"
+    if has_mpi:
+        header += f" {'Nodes':<{col_nodes}}"
+        sep += f" {'─' * col_nodes}"
+    header += " Log"
+    sep += f" {'─' * 20}"
     sys.stdout.write(f"\033[K{header}\n")
-    sys.stdout.write(f"\033[K{separator}\n")
+    sys.stdout.write(f"\033[K{sep}\n")
 
     for job in jobs:
         test_id = str(job["test"]["id"])
@@ -1363,10 +1373,18 @@ def draw_dashboard(jobs: List[Dict[str, Any]], first_draw: bool = False) -> int:
         else:
             elapsed = format_elapsed(time.time() - job["start_time"])
         status_str = status_display(job["status"])
+        cores = job.get("cores", 1)
+        nodes = job.get("nodes", 0)
+        cores_str = str(cores) if cores > 1 else ""
+        nodes_str = str(nodes) if nodes > 0 else ""
         log_col = ""
         if job["status"] in (STATUS_FAIL, STATUS_SUBMIT_ERR):
             log_col = f"\033[2m{job_log_path(job)}\033[0m"
-        sys.stdout.write(f"\033[K  {test_id:<{col_test}} {status_str:<{col_status + 9}} {elapsed:<{col_time}} {log_col}\n")
+        line = f"\033[K  {test_id:<{col_test}} {status_str:<{col_status + 9}} {elapsed:<{col_time}} {cores_str:<{col_cores}}"
+        if has_mpi:
+            line += f" {nodes_str:<{col_nodes}}"
+        line += f" {log_col}\n"
+        sys.stdout.write(line)
 
     pass_count = sum(1 for j in jobs if j["status"] == STATUS_PASS)
     fail_count = sum(1 for j in jobs if j["status"] in (STATUS_FAIL, STATUS_SUBMIT_ERR))
@@ -1428,12 +1446,16 @@ def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
             "status": STATUS_PENDING,
             "start_time": time.time(),
             "run_job_cmd": None,
+            "cores": 1,
+            "nodes": 0,
         }
         if result is None:
             set_job_status(job_entry, STATUS_SUBMIT_ERR)
         else:
             build_job_cmd, run_job_cmd, binary, build_stderr, stdout_path = result
             job_entry["run_job_cmd"] = run_job_cmd
+            job_entry["cores"] = test.get("_run_cores", 1)
+            job_entry["nodes"] = test.get("_run_nodes", 0)
             # Extract the --wrap content from the build command
             wrap_idx = build_job_cmd.index("--wrap")
             build_scripts.append(build_job_cmd[wrap_idx + 1])
