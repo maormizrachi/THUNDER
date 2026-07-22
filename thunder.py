@@ -734,6 +734,44 @@ def sbatch_submit(command: List[str], cwd: Path, env: Dict[str, str]) -> Tuple[i
     return (0, job_id) if job_id else (1, "")
 
 
+def parse_slurm_memory_mb(value: str) -> int:
+    """Convert SLURM memory text to MiB."""
+    text = value.strip().rstrip("+")
+    if not text:
+        return 0
+    suffix = text[-1].upper()
+    multiplier = {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024}.get(suffix)
+    if multiplier is not None:
+        text = text[:-1]
+    else:
+        multiplier = 1
+    try:
+        return int(float(text) * multiplier)
+    except ValueError:
+        return 0
+
+
+def compute_tasks_per_node(memory_per_cpu: str, partition_args: List[str]) -> int:
+    """Determine safe tasks per node from the smallest available node."""
+    required_mb = parse_slurm_memory_mb(memory_per_cpu)
+    if required_mb <= 0:
+        raise ThunderError(f"Invalid memory per CPU value: {memory_per_cpu}")
+    result = subprocess.run(
+        ["sinfo", *partition_args, "-h", "-o", "%m"],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        raise ThunderError(f"Unable to query SLURM node memory with sinfo: {result.stderr.strip()}")
+    node_memories = [
+        parse_slurm_memory_mb(line)
+        for line in result.stdout.splitlines()
+        if parse_slurm_memory_mb(line) > 0
+    ]
+    if not node_memories:
+        raise ThunderError("sinfo returned no usable node memory for the selected partition")
+    return min(node_memories) // required_mb
+
+
 def wait_for_job(job_id: str, test_id: str, status_label: str,
                  log_path: str = "") -> int:
     """Poll a SLURM job until it finishes. Returns exit code."""
@@ -1223,6 +1261,18 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
         info, "SLURM_NTASKS", args.mode,
         metadata_value(info, "MPI_NP", args.mode, run.get("tasks")),
     )
+    memory_per_cpu = metadata_value(
+        info, "SLURM_MEM_PER_CPU", args.mode,
+        metadata_value(info, "MEM_PER_CPU", args.mode),
+    )
+    node_count = metadata_value(info, "SLURM_NODES", args.mode)
+    memory_tasks_per_node = 0
+    if memory_per_cpu and task_count:
+        memory_tasks_per_node = compute_tasks_per_node(str(memory_per_cpu), partition_args)
+        if memory_tasks_per_node <= 0:
+            raise ThunderError(
+                f"{test['id']}: {memory_per_cpu} per CPU exceeds available SLURM node memory"
+            )
     run_job_cmd = [
         "sbatch",
         f"--job-name=thunder_run_{sanitized_id}",
@@ -1236,10 +1286,18 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
         run_job_cmd.append(f"--ntasks={task_count}")
     elif not has_ntasks_argument:
         run_job_cmd.append("--ntasks=1")
-    node_count = metadata_value(info, "SLURM_NODES", args.mode)
+    has_tasks_per_node_argument = any(
+        item in {"-t", "--ntasks-per-node"} or item.startswith("--ntasks-per-node=")
+        for item in extra_slurm_args
+    )
+    if memory_tasks_per_node and not has_tasks_per_node_argument:
+        run_job_cmd.append(f"--ntasks-per-node={memory_tasks_per_node}")
+        if task_count and not node_count:
+            node_count = (int(task_count) + memory_tasks_per_node - 1) // memory_tasks_per_node
+        if "--exclusive" not in extra_slurm_args:
+            run_job_cmd.append("--exclusive")
     if node_count:
         run_job_cmd.append(f"--nodes={node_count}")
-    memory_per_cpu = metadata_value(info, "SLURM_MEM_PER_CPU", args.mode)
     if memory_per_cpu:
         run_job_cmd.append(f"--mem-per-cpu={memory_per_cpu}")
     if as_bool(metadata_value(info, "EXCLUSIVE", args.mode, False)):
@@ -1519,17 +1577,24 @@ def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
         test_config = test["config"]
         test_root = test["project_root"]
         build = provider_config(test_config, test, "build", test_config.get("build", {}))
-        # Apply per-test profile if available (multi-phase concurrent mode)
+        # Apply per-test mode/profile in mixed serial/MPI concurrent runs.
+        phase = test.get("_phase")
         phase_profile = test.get("_phase_profile")
+        saved_mode = args.mode
         saved_profiles: Dict[str, str] = {}
+        if phase:
+            args.mode = str(phase)
         if phase_profile:
             for profile_dest in ("profile", "config"):
                 if hasattr(args, profile_dest):
                     saved_profiles[profile_dest] = getattr(args, profile_dest)
                     setattr(args, profile_dest, phase_profile)
-        result = prepare_slurm_commands(test_config, args, test_root, test, artifact, build)
-        for profile_dest, saved_val in saved_profiles.items():
-            setattr(args, profile_dest, saved_val)
+        try:
+            result = prepare_slurm_commands(test_config, args, test_root, test, artifact, build)
+        finally:
+            args.mode = saved_mode
+            for profile_dest, saved_val in saved_profiles.items():
+                setattr(args, profile_dest, saved_val)
         job_entry: Dict[str, Any] = {
             "test": test,
             "artifact": artifact,
@@ -1732,6 +1797,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.mode == "serial_then_mpi":
         phases = ["serial", "mpi"]
     elif args.mode == "mpi_then_serial":
+        phases = ["mpi", "serial"]
+    elif args.mode == "all":
         phases = ["mpi", "serial"]
     else:
         phases = [args.mode]
