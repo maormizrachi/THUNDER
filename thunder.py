@@ -203,7 +203,9 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
                         default=str(defaults.get("mode", "all")),
                         help="Filter tests by TAGS")
     parser.add_argument("--nproc", type=int, default=os.cpu_count() or 1,
-                        help="Build parallelism")
+                        help="Build parallelism (local mode)")
+    parser.add_argument("--compile-jobs", type=int, default=8,
+                        help="Number of CPUs for SLURM build jobs (default: 8)")
     parser.add_argument("--artifact-dir", help="Override the regression artifact directory")
     parser.add_argument("--keep-artifacts", action="store_true", help="Keep artifacts on success")
     parser.add_argument("--verbose", action="store_true", help="Print commands and subprocess output")
@@ -559,20 +561,22 @@ def build_plan(config: Dict[str, Any], args: argparse.Namespace, project_root: P
     if isolated_job and str(build.get("mode", "grouped")) == "grouped":
         isolated_id = str(test["id"]).replace("/", "__")
         build_directory = build_directory / "thunder_jobs" / isolated_id
+    nproc = getattr(args, "compile_jobs", args.nproc) if isolated_job else args.nproc
     binary_template = str(build.get("binary", "{build_dir}/examples/{build_target}"))
     mapping = placeholders(
         project_root, build_directory, test, Path(binary_template), args
     )
+    mapping["nproc"] = nproc
     binary = Path(replace_placeholders(binary_template, mapping)).expanduser()
     if str(build.get("mode", "grouped")) == "grouped":
         configure_command = command_with_placeholders(
             build.get("configure_command", []),
-            {"project_root": project_root, "build_dir": build_directory, "nproc": args.nproc},
+            {"project_root": project_root, "build_dir": build_directory, "nproc": nproc},
         )
         configure_command.extend(cmake_arguments(config, args, build))
         build_command = command_with_placeholders(
             build.get("build_command", []),
-            {"project_root": project_root, "build_dir": build_directory, "nproc": args.nproc},
+            {"project_root": project_root, "build_dir": build_directory, "nproc": nproc},
         )
         build_command.extend([
             "--target",
@@ -810,13 +814,14 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
             *build_steps,
             f"echo 0 >{shlex.quote(str(artifact / 'build_status.txt'))}",
         ])
+        compile_jobs = args.compile_jobs
         build_job_cmd = [
             "sbatch",
             f"--job-name=thunder_build_{sanitized_id}",
             f"--chdir={project_root}",
             f"--output={build_stdout}",
             f"--error={build_stderr}",
-            "--exclusive",
+            f"--ntasks={compile_jobs}",
             "--time=01:00:00",
             *partition_args,
             "--wrap", build_wrapped,
@@ -1115,13 +1120,14 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
         *build_steps,
         f"echo 0 >{shlex.quote(str(artifact / 'build_status.txt'))}",
     ])
+    compile_jobs = args.compile_jobs
     build_job_cmd = [
         "sbatch",
         f"--job-name=thunder_build_{sanitized_id}",
         f"--chdir={project_root}",
         f"--output={build_stdout}",
         f"--error={build_stderr}",
-        "--exclusive",
+        f"--ntasks={compile_jobs}",
         "--time=01:00:00",
         *partition_args,
         "--wrap", build_wrapped,
