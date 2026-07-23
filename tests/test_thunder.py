@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import thunder
 
@@ -94,6 +97,199 @@ class ParsingTests(unittest.TestCase):
             path.write_text('RUN_ARGS=["--small", "10"]\n', encoding="utf-8")
             values = thunder.parse_regression_info(path)
             self.assertEqual(values["RUN_ARGS"], ["--small", "10"])
+
+
+class RunCommandTests(unittest.TestCase):
+    def test_mode_default_and_test_override(self):
+        run = {
+            "default_command": "{binary}",
+            "default_commands": {
+                "mpi": 'mpirun -np ${SLURM_NTASKS} "{binary}"',
+            },
+        }
+        self.assertEqual(thunder.run_command_value({}, run, "serial"), "{binary}")
+        self.assertEqual(
+            thunder.run_command_value({}, run, "mpi"),
+            'mpirun -np ${SLURM_NTASKS} "{binary}"',
+        )
+        self.assertEqual(
+            thunder.run_command_value({"RUN_COMMAND": "custom"}, run, "mpi"),
+            "custom",
+        )
+
+
+class DependencyTests(unittest.TestCase):
+    @staticmethod
+    def make_test(test_id, dependencies=""):
+        return {
+            "id": test_id,
+            "info": {"TEST_ID": test_id, "TAGS": "mpi", "DEPENDS_ON": dependencies},
+        }
+
+    def test_dependencies_are_added_and_topologically_ordered(self):
+        child = self.make_test("child")
+        aggregate = self.make_test("aggregate", "child")
+        expanded = thunder.expand_test_dependencies([child, aggregate], [aggregate], "mpi")
+        ordered = thunder.ordered_tests_by_dependencies(expanded)
+        self.assertEqual([test["id"] for test in ordered], ["child", "aggregate"])
+
+    def test_missing_dependency_is_rejected(self):
+        aggregate = self.make_test("aggregate", "missing")
+        with self.assertRaisesRegex(thunder.ThunderError, "Unknown test dependency"):
+            thunder.expand_test_dependencies([aggregate], [aggregate], "mpi")
+
+    def test_dependency_cycle_is_rejected(self):
+        first = self.make_test("first", "second")
+        second = self.make_test("second", "first")
+        with self.assertRaisesRegex(thunder.ThunderError, "Dependency cycle"):
+            thunder.expand_test_dependencies([first, second], [first], "mpi")
+
+    def test_dependency_outcome_propagates_failure(self):
+        aggregate = self.make_test("aggregate", "first second")
+        self.assertEqual(
+            thunder.dependency_outcome(
+                aggregate,
+                {"first": thunder.STATUS_PASS, "second": thunder.STATUS_FAIL},
+            ),
+            ("blocked", ["second"]),
+        )
+        self.assertEqual(
+            thunder.dependency_outcome(
+                aggregate,
+                {"first": thunder.STATUS_PASS, "second": thunder.STATUS_PASS},
+            ),
+            ("ready", []),
+        )
+
+
+class BuildFreeTests(unittest.TestCase):
+    def test_prepare_slurm_commands_omits_build_and_binary_check(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            test_directory = root / "aggregate"
+            artifact = root / "artifact"
+            test_directory.mkdir()
+            artifact.mkdir()
+            test = {
+                "id": "aggregate",
+                "relative": "aggregate",
+                "directory": test_directory,
+                "metadata": test_directory / "REGRESSION_INFO",
+                "provider": "rich",
+                "info": {
+                    "TEST_ID": "aggregate",
+                    "TAGS": "mpi",
+                    "SKIP_BUILD": "YES",
+                    "RUN_COMMAND": "echo aggregate",
+                    "SLURM_NTASKS": "1",
+                    "EXCLUSIVE": "NO",
+                    "TIMEOUT": "60",
+                },
+            }
+            config = {
+                "runs": {"rich": {"mode": "slurm", "tasks": 1}},
+                "environment": {},
+            }
+            args = SimpleNamespace(
+                mode="mpi",
+                nproc=8,
+                compile_jobs=8,
+                partition=None,
+                project=None,
+                config="gnuReleaseMPI",
+            )
+            result = thunder.prepare_slurm_commands(
+                config, args, root, test, artifact, {"build_dir": "build"}
+            )
+            self.assertIsNotNone(result)
+            build_job, run_job, _, _, _ = result
+            self.assertEqual(build_job, [])
+            self.assertIn(f"--chdir={test_directory}", run_job)
+            wrapped_run = run_job[run_job.index("--wrap") + 1]
+            self.assertNotIn("test -x", wrapped_run)
+            self.assertIn("echo aggregate", wrapped_run)
+
+
+class RunDirectoryTests(unittest.TestCase):
+    def test_input_directory_uses_run_dir_rel(self):
+        root = Path("/tmp/project")
+        test = {"info": {"RUN_DIR_REL": "cases/foo"}, "directory": "/tmp/project/cases/foo"}
+        self.assertEqual(thunder.test_input_directory(root, test), (root / "cases/foo").resolve())
+
+    def test_check_uses_artifact_not_execution_directory(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "source"
+            artifact = root / "artifact"
+            source.mkdir()
+            artifact.mkdir()
+            (artifact / "run.stdout.log").write_text("", encoding="utf-8")
+            (artifact / "run.stderr.log").write_text("", encoding="utf-8")
+            check_library = root / "checks.sh"
+            check_library.write_text(
+                f'check_smoke() {{ [[ "$1" == "{artifact}" ]]; }}\n',
+                encoding="utf-8",
+            )
+            test = {
+                "info": {"CHECK_FUNCTION": "check_smoke"},
+                "provider": "rich",
+                "run_directory": source,
+            }
+            passed, _ = thunder.run_check(
+                {"checks": {"library": "checks.sh"}},
+                test,
+                artifact,
+                root,
+                SimpleNamespace(),
+            )
+            self.assertTrue(passed)
+
+    def test_only_new_source_outputs_are_collected(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "source"
+            artifact = root / "artifact"
+            source.mkdir()
+            artifact.mkdir()
+            old_input = source / "input.py"
+            old_input.write_text("input", encoding="utf-8")
+            os.utime(old_input, (0, 0))
+            marker = artifact / ".thunder_run_start"
+            marker.touch()
+            os.utime(marker, (1, 1))
+            generated = source / "profiles" / "profile.txt"
+            generated.parent.mkdir()
+            generated.write_text("output", encoding="utf-8")
+            result = subprocess.run(
+                ["bash", "-lc", thunder.shell_collect_outputs(source, artifact, marker)],
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(
+                (artifact / "profiles" / "profile.txt").read_text(encoding="utf-8"),
+                "output",
+            )
+            self.assertFalse((artifact / "input.py").exists())
+
+    def test_submission_host_reconciles_source_outputs(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "case"
+            artifact = root / "artifact"
+            source.mkdir()
+            artifact.mkdir()
+            (artifact / "run_info.txt").write_text(
+                "Run start time: 1970-01-01T00:00:01+00:00\n",
+                encoding="utf-8",
+            )
+            output = source / "profile.txt"
+            output.write_text("profile", encoding="utf-8")
+            test = {"info": {}, "directory": source}
+            thunder.collect_generated_outputs(root, test, artifact)
+            self.assertEqual(
+                (artifact / "profile.txt").read_text(encoding="utf-8"),
+                "profile",
+            )
 
 
 if __name__ == "__main__":

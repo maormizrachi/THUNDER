@@ -146,20 +146,28 @@ Useful metadata fields include:
 | `BUILD_TARGET` | Target for a grouped build |
 | `BUILD_TEST_NAME` | Source/name for a per-test build |
 | `BUILD_ARGS` | Additional build arguments |
-| `RUN_COMMAND` | Command executed from the run directory |
+| `RUN_COMMAND` | Command executed from the test source/input directory |
 | `RUN_ARGS` | Additional arguments; JSON arrays are supported |
 | `RUN_MODE` | `direct` or `slurm` |
-| `RUN_DIR_REL` | Optional project-relative run directory |
+| `RUN_DIR_REL` | Optional project-relative execution directory |
 | `TIMEOUT` | Runtime limit in seconds |
 | `MPI_NP` / `SLURM_NTASKS` | Requested MPI ranks |
 | `SLURM_PARTITION` | SLURM partition |
 | `SLURM_NODES` | Requested nodes |
 | `SLURM_MEM_PER_CPU` | Requested memory per CPU |
 | `CHECK_FUNCTION` | Function from the configured check library |
+| `DEPENDS_ON` | Space-separated prerequisite test IDs |
+| `SKIP_BUILD` | Set to `YES` for run/check-only aggregate tests |
 
 Mode-specific fields such as `RUN_COMMAND_SERIAL`, `RUN_COMMAND_MPI`,
 `RUN_MODE_SERIAL`, and `SLURM_NTASKS_MPI` can describe one test's serial and
 MPI variants without duplicating its directory or source.
+
+THUNDER executes from the test directory so relative scripts and reference data
+remain available. Tests can write directly to `THUNDER_ARTIFACT_DIR`; THUNDER
+also collects files created or modified in the test directory during the run.
+Checks always receive the artifact directory. `THUNDER_RUN_ROOT` names its
+timestamped parent directory.
 
 ### 4. Provide checks
 
@@ -218,11 +226,12 @@ generated help output.
 2. It recursively discovers every configured directory containing
    `REGRESSION_INFO`.
 3. It filters the discovered tests by `--mode` and `--test`.
-4. For SLURM tests, it submits one job per selected test. The job performs
-   configuration, compilation, and execution on the compute node.
-5. After the job completes, THUNDER invokes the configured check function and
+4. For SLURM tests, it submits build and run jobs and executes from the test
+   directory.
+5. It collects generated outputs into the result artifact.
+6. After the job completes, THUNDER invokes the configured check function and
    writes the result.
-6. It writes logs, exit codes, check results, and a summary below
+7. It writes logs, exit codes, check results, and a summary below
    `regression_results/<timestamp>/`.
 
 This keeps compilation and test execution off login/gate nodes. `--local` is

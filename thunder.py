@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import argparse
 import atexit
+from datetime import datetime
 import json
 import math
 import os
 import signal
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -21,6 +23,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 # Global registry of SLURM job IDs submitted by this process.
 _active_job_ids: Set[str] = set()
 _nohup_mode: bool = False
+_module_output_cache: Optional[str] = None
+RUN_INFO_FILENAME = "run_info.txt"
 
 
 def _cancel_all_jobs(signum: Optional[int] = None, frame: Any = None) -> None:
@@ -49,6 +53,195 @@ def register_job_id(job_id: str) -> None:
 def unregister_job_id(job_id: str) -> None:
     """Remove a completed job ID from the cleanup set."""
     _active_job_ids.discard(job_id)
+
+
+def real_datetime() -> str:
+    """Return the current local time with an explicit timezone."""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def capture_module_output() -> str:
+    """Capture the submission environment's ``ml`` output once."""
+    global _module_output_cache
+    if _module_output_cache is not None:
+        return _module_output_cache
+    command = (
+        "if command -v ml >/dev/null 2>&1; then "
+        "ml 2>&1; "
+        "elif command -v module >/dev/null 2>&1; then "
+        "module list 2>&1; "
+        "else printf '%s\\n' 'ml/module command unavailable'; fi"
+    )
+    result = subprocess.run(
+        ["bash", "-lc", command],
+        capture_output=True,
+        text=True,
+    )
+    output = (result.stdout + result.stderr).strip()
+    _module_output_cache = output or "ml produced no output"
+    return _module_output_cache
+
+
+def run_info_path(artifact: Path) -> Path:
+    return artifact / RUN_INFO_FILENAME
+
+
+def append_run_info(artifact: Path, lines: Sequence[str]) -> None:
+    """Append human-readable lifecycle information to the single info file."""
+    path = run_info_path(artifact)
+    with path.open("a", encoding="utf-8") as stream:
+        for line in lines:
+            stream.write(f"{line}\n")
+
+
+def initialize_run_info(artifact: Path, test: Dict[str, Any],
+                        project_root: Path, args: argparse.Namespace,
+                        mode: str, run_mode: str) -> None:
+    """Create the one per-test metadata file before work is submitted."""
+    info = test["info"]
+    test_id = str(test["id"])
+    timeout_value = test_timeout_seconds(info, test_id, mode)
+    task_count = metadata_value(
+        info, "SLURM_NTASKS", mode,
+        metadata_value(info, "MPI_NP", mode, None),
+    )
+    memory_per_cpu = metadata_value(
+        info, "SLURM_MEM_PER_CPU", mode,
+        metadata_value(info, "MEM_PER_CPU", mode, None),
+    )
+    partition = (
+        test.get("_partition")
+        or args.partition
+        or metadata_value(info, "SLURM_PARTITION", mode, None)
+        or ("local" if run_mode == "direct" else "default")
+    )
+    requested_nodes = (
+        test.get("_run_nodes")
+        or metadata_value(info, "SLURM_NODES", mode, None)
+        or "automatic"
+    )
+    requested_cores = task_count or (args.nproc if run_mode == "direct" else 1)
+    origin = test.get("context_name", "root")
+    module_output = capture_module_output()
+    lines = [
+        "THUNDER test information",
+        f"Test name: {test_id}",
+        f"Origin: {'' if origin == 'root' else origin}",
+        f"Project root: {project_root}",
+        f"Test directory: {test['directory']}",
+        f"Mode: {mode}",
+        f"Run mode: {run_mode}",
+        f"Start time: {real_datetime()}",
+        "Status: submitted",
+        f"Requested cores: {requested_cores}",
+        f"Requested nodes: {requested_nodes}",
+        f"Memory per CPU: {memory_per_cpu or 'default'}",
+        f"Partition: {partition}",
+        f"Run time limit: {format_slurm_time(timeout_value)}",
+        "Build time limit: 00:08:00",
+        f"Submission host: {os.uname().nodename}",
+        "Modules (submission host; output of ml):",
+        module_output,
+        f"Build stdout log: {artifact / 'build.stdout.log'}",
+        f"Build stderr log: {artifact / 'build.stderr.log'}",
+        f"Run stdout log: {artifact / 'run.stdout.log'}",
+        f"Run stderr log: {artifact / 'run.stderr.log'}",
+        "",
+    ]
+    run_info_path(artifact).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def complete_run_info(artifact: Path, status: str, result: str,
+                      exit_code: Optional[int] = None) -> None:
+    """Record final lifecycle information for a test."""
+    lines = [
+        f"End time: {real_datetime()}",
+        f"Status: {status}",
+        f"Result: {result}",
+    ]
+    if exit_code is not None:
+        lines.append(f"Run exit code: {exit_code}")
+    append_run_info(artifact, ["", *lines])
+
+
+def info_field(artifact: Path, field: str) -> str:
+    """Read the last value of a scalar field from run_info.txt."""
+    path = run_info_path(artifact)
+    if not path.exists():
+        return ""
+    prefix = f"{field}:"
+    for line in reversed(path.read_text(encoding="utf-8").splitlines()):
+        if line.startswith(prefix):
+            return line[len(prefix):].strip()
+    return ""
+
+
+def info_epoch(artifact: Path, field: str) -> int:
+    value = info_field(artifact, field)
+    if not value:
+        return 0
+    try:
+        return int(datetime.fromisoformat(value).timestamp())
+    except ValueError:
+        return 0
+
+
+def shell_module_capture(info_path: Path, label: str) -> str:
+    """Return shell commands that append ``ml`` output to run_info.txt."""
+    quoted_path = shlex.quote(str(info_path))
+    quoted_label = shlex.quote(f"{label}:")
+    return (
+        f"printf '%s\\n' {quoted_label} >>{quoted_path}; "
+        f"if command -v ml >/dev/null 2>&1; then "
+        f"ml >>{quoted_path} 2>&1 || true; "
+        f"elif command -v module >/dev/null 2>&1; then "
+        f"module list >>{quoted_path} 2>&1 || true; "
+        f"else printf '%s\\n' 'ml/module command unavailable' >>{quoted_path}; fi"
+    )
+
+
+def shell_collect_outputs(run_directory: Path, artifact: Path, marker: Path) -> str:
+    """Return shell code that copies outputs created during a run to its artifact."""
+    source_text = str(run_directory)
+    source = shlex.quote(source_text)
+    destination_root = shlex.quote(str(artifact))
+    marker_path = shlex.quote(str(marker))
+    return (
+        "while IFS= read -r -d '' output; do "
+        f"relative=\"${{output#{source_text}/}}\"; "
+        f"destination={destination_root}/\"$relative\"; "
+        "mkdir -p \"$(dirname \"$destination\")\"; "
+        "cp -a \"$output\" \"$destination\"; "
+        f"done < <(find {source} -type f -newer {marker_path} "
+        "! -path '*/__pycache__/*' ! -name '*.pyc' -print0); "
+        f"rm -f {marker_path}"
+    )
+
+
+def collect_generated_outputs(project_root: Path, test: Dict[str, Any],
+                              artifact: Path) -> None:
+    """Reconcile source-cwd outputs into the artifact before checking."""
+    run_start_epoch = info_epoch(artifact, "Run start time")
+    if run_start_epoch == 0:
+        return
+    source = test_input_directory(project_root, test)
+    if not source.is_dir() or source == artifact:
+        return
+    for attempt in range(3):
+        for output in source.rglob("*"):
+            if not output.is_file() or "__pycache__" in output.parts or output.suffix == ".pyc":
+                continue
+            try:
+                if output.stat().st_mtime < run_start_epoch:
+                    continue
+                relative = output.relative_to(source)
+                destination = artifact / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(output, destination)
+            except OSError:
+                continue
+        if attempt < 2:
+            time.sleep(0.2)
 
 
 class ThunderError(RuntimeError):
@@ -171,6 +364,39 @@ def format_slurm_time(value: Any) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
+def test_timeout_seconds(info: Dict[str, Any], test_id: str, mode: str) -> int:
+    """Return the running-time limit for a test in seconds."""
+    explicit = metadata_value(info, "TIMEOUT", mode)
+    if explicit is not None and str(explicit).strip() != "":
+        return max(1, int(math.ceil(float(explicit))))
+    tags = {tag.lower() for tag in str(info.get("TAGS", "")).split()}
+    if test_id.rsplit("/", 1)[-1] == "moving_slab":
+        return 90 * 60
+    if "mpi" in tags:
+        return 30 * 60
+    return 15 * 60
+
+
+def slurm_project_args(args: argparse.Namespace) -> List[str]:
+    if not args.project:
+        return []
+    return [f"--project={args.project}"]
+
+
+def is_mpi_test(info: Dict[str, Any]) -> bool:
+    return "mpi" in {tag.lower() for tag in str(info.get("TAGS", "")).split()}
+
+
+def exclusive_requested(info: Dict[str, Any], mode: str,
+                        extra_slurm_args: Sequence[str]) -> bool:
+    explicit = metadata_value(info, "EXCLUSIVE", mode)
+    if explicit is not None:
+        return as_bool(explicit)
+    if any(item in {"--exclusive", "-x"} for item in extra_slurm_args):
+        return True
+    return is_mpi_test(info)
+
+
 def command_text(command: Sequence[str]) -> str:
     return " ".join(shlex.quote(part) for part in command)
 
@@ -242,7 +468,8 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
     parser.add_argument("--compile-jobs", type=int, default=8,
                         help="Number of CPUs for SLURM build jobs (default: 8)")
     parser.add_argument("--artifact-dir", help="Override the regression artifact directory")
-    parser.add_argument("--keep-artifacts", action="store_true", help="Keep artifacts on success")
+    parser.add_argument("--keep-artifacts", action="store_true",
+                        help="Compatibility option; test metadata is always retained")
     parser.add_argument("--verbose", action="store_true", help="Print commands and subprocess output")
     parser.add_argument("--dry-run", action="store_true", help="Print resolved work without executing")
     parser.add_argument("--recheck", action="store_true", help="Run checks against the latest artifact")
@@ -250,6 +477,7 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
                         help="Delete the configured regression artifact directory")
     parser.add_argument("--local", action="store_true", help="Run SLURM tests directly")
     parser.add_argument("--partition", help="Override the SLURM partition")
+    parser.add_argument("--project", help="SLURM project/account for submitted jobs")
     parser.add_argument("--sequential", action="store_true", help="Run tests sequentially (alias for --no-concurrent)")
     parser.add_argument("--no-concurrent", action="store_true", help="Run tests sequentially")
     parser.add_argument("--concurrent", type=int, default=0, metavar="N",
@@ -431,7 +659,81 @@ def selected_tests(tests: List[Dict[str, Any]], args: argparse.Namespace,
         unknown -= aliases
         if unknown and strict_mode:
             raise ThunderError("Unknown or mode-filtered test: " + ", ".join(sorted(unknown)))
-    return selected
+    return expand_test_dependencies(tests, selected, args.mode)
+
+
+def test_dependencies(test: Dict[str, Any]) -> List[str]:
+    return [str(value) for value in as_list(test["info"].get("DEPENDS_ON", ""))]
+
+
+def expand_test_dependencies(tests: List[Dict[str, Any]], selected: List[Dict[str, Any]],
+                             mode: str) -> List[Dict[str, Any]]:
+    """Include selected tests' transitive dependencies and validate the graph."""
+    by_id = {str(test["id"]): test for test in tests}
+    result = list(selected)
+    included = {str(test["id"]) for test in result}
+    visiting: set = set()
+    visited: set = set()
+
+    def visit(test_id: str) -> None:
+        if test_id in visiting:
+            raise ThunderError(f"Dependency cycle detected at test: {test_id}")
+        if test_id in visited:
+            return
+        test = by_id.get(test_id)
+        if test is None:
+            raise ThunderError(f"Unknown test dependency: {test_id}")
+        if not test_matches_mode(test, mode):
+            raise ThunderError(f"Mode-filtered test dependency: {test_id}")
+        visiting.add(test_id)
+        for dependency_id in test_dependencies(test):
+            visit(dependency_id)
+            if dependency_id not in included:
+                result.append(by_id[dependency_id])
+                included.add(dependency_id)
+        visiting.remove(test_id)
+        visited.add(test_id)
+
+    for selected_test in list(result):
+        visit(str(selected_test["id"]))
+    return result
+
+
+def ordered_tests_by_dependencies(selected: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Return tests in stable topological order."""
+    by_id = {str(test["id"]): test for test in selected}
+    ordered: List[Dict[str, Any]] = []
+    visited: set = set()
+
+    def visit(test: Dict[str, Any]) -> None:
+        test_id = str(test["id"])
+        if test_id in visited:
+            return
+        for dependency_id in test_dependencies(test):
+            if dependency_id not in by_id:
+                raise ThunderError(f"Dependency {dependency_id} is not selected for {test_id}")
+            visit(by_id[dependency_id])
+        visited.add(test_id)
+        ordered.append(test)
+
+    for selected_test in selected:
+        visit(selected_test)
+    return ordered
+
+
+def dependency_outcome(test: Dict[str, Any], statuses: Dict[str, str]) -> Tuple[str, List[str]]:
+    """Return ready, waiting, or blocked for a dependency-aware test."""
+    dependencies = test_dependencies(test)
+    failed = [
+        dependency_id for dependency_id in dependencies
+        if statuses.get(dependency_id) in TERMINAL_STATES
+        and statuses.get(dependency_id) != STATUS_PASS
+    ]
+    if failed:
+        return "blocked", failed
+    if all(statuses.get(dependency_id) == STATUS_PASS for dependency_id in dependencies):
+        return "ready", []
+    return "waiting", []
 
 
 def placeholders(project_root: Path, build_dir: Path, test: Dict[str, Any],
@@ -494,6 +796,24 @@ def cmake_arguments(config: Dict[str, Any], args: argparse.Namespace,
     return result
 
 
+def build_argument_cmake(info: Dict[str, Any], build: Dict[str, Any]) -> List[str]:
+    result: List[str] = []
+    mappings = build.get("argument_cmake", {})
+    for argument in as_list(info.get("BUILD_ARGS", "")):
+        if argument.startswith("-D"):
+            result.append(argument)
+            continue
+        name, separator, value = argument.partition("=")
+        template = mappings.get(name)
+        if template is None:
+            raise ThunderError(
+                f"Unsupported build argument {argument!r}; add it to build.argument_cmake"
+            )
+        replacement = str(template).replace("{value}", value if separator else "1")
+        result.append(f"-D{replacement}")
+    return result
+
+
 def provider_config(config: Dict[str, Any], test: Dict[str, Any],
                     section: str, fallback: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     provider = str(test.get("provider", "default"))
@@ -513,6 +833,16 @@ def metadata_value(info: Dict[str, Any], field: str, mode: str,
     if mode == "all" and f"{field}_MPI" in info:
         return info[f"{field}_MPI"]
     return info.get(field, default)
+
+
+def run_command_value(info: Dict[str, Any], run: Dict[str, Any], mode: str) -> Any:
+    command = metadata_value(info, "RUN_COMMAND", mode)
+    if command is not None:
+        return command
+    default_commands = run.get("default_commands", {})
+    if isinstance(default_commands, dict) and mode in default_commands:
+        return default_commands[mode]
+    return run.get("default_command", "{binary}")
 
 
 def print_command(label: str, command: Sequence[str], verbose: bool) -> None:
@@ -550,7 +880,9 @@ def configure_and_build(config: Dict[str, Any], args: argparse.Namespace,
                         project_root: Path, tests: List[Dict[str, Any]],
                         build: Dict[str, Any]) -> bool:
     mode = str(build.get("mode", "grouped"))
-    build_directory = (project_root / str(build.get("build_dir", "build_regression"))).resolve()
+    build_directory = resolve_build_directory(
+        project_root, str(build.get("build_dir", "build_regression"))
+    )
     build_directory.mkdir(parents=True, exist_ok=True)
     base_placeholders = {"project_root": project_root, "build_dir": build_directory, "nproc": args.nproc}
     configure = command_with_placeholders(build.get("configure_command", []), base_placeholders)
@@ -588,7 +920,9 @@ def configure_and_build(config: Dict[str, Any], args: argparse.Namespace,
 
 def per_test_build(config: Dict[str, Any], args: argparse.Namespace, project_root: Path,
                    test: Dict[str, Any], build: Dict[str, Any]) -> Tuple[bool, Path]:
-    build_directory = (project_root / str(build.get("build_dir", "build"))).resolve()
+    build_directory = resolve_build_directory(
+        project_root, str(build.get("build_dir", "build"))
+    )
     binary_template = str(build.get("binary", "{project_root}/build/{test_id}"))
     binary = Path(replace_placeholders(binary_template, placeholders(
         project_root, build_directory, test, Path(binary_template), args
@@ -610,10 +944,23 @@ def per_test_build(config: Dict[str, Any], args: argparse.Namespace, project_roo
     return result.returncode == 0, binary
 
 
+def resolve_build_directory(project_root: Path, build_dir: str) -> Path:
+    """Resolve a build directory relative to the owning project."""
+    resolved_value = replace_placeholders(
+        build_dir, {"project_root": str(project_root)}
+    )
+    path = Path(resolved_value).expanduser()
+    if not path.is_absolute():
+        path = project_root / path
+    return path.resolve()
+
+
 def build_plan(config: Dict[str, Any], args: argparse.Namespace, project_root: Path,
                test: Dict[str, Any], build: Dict[str, Any],
                isolated_job: bool = False) -> Tuple[List[str], List[str], Path]:
-    build_directory = (project_root / str(build.get("build_dir", "build_regression"))).resolve()
+    build_directory = resolve_build_directory(
+        project_root, str(build.get("build_dir", "build_regression"))
+    )
     if isolated_job and str(build.get("mode", "grouped")) == "grouped":
         isolated_id = str(test["id"]).replace("/", "__")
         build_directory = build_directory / "thunder_jobs" / isolated_id
@@ -625,18 +972,29 @@ def build_plan(config: Dict[str, Any], args: argparse.Namespace, project_root: P
     mapping["nproc"] = nproc
     binary = Path(replace_placeholders(binary_template, mapping)).expanduser()
     if str(build.get("mode", "grouped")) == "grouped":
+        configure_mapping = dict(mapping)
+        configure_mapping["nproc"] = nproc
         configure_command = command_with_placeholders(
             build.get("configure_command", []),
-            {"project_root": project_root, "build_dir": build_directory, "nproc": nproc},
+            configure_mapping,
         )
         configure_command.extend(cmake_arguments(config, args, build))
+        configure_command.extend(build_argument_cmake(test["info"], build))
+        build_mapping = dict(mapping)
+        build_mapping["nproc"] = nproc
         build_command = command_with_placeholders(
             build.get("build_command", []),
-            {"project_root": project_root, "build_dir": build_directory, "nproc": nproc},
+            build_mapping,
+        )
+        target_template = build.get("target")
+        target = (
+            replace_placeholders(str(target_template), build_mapping)
+            if target_template is not None
+            else str(test["info"].get("BUILD_TARGET", test["directory"].name))
         )
         build_command.extend([
             "--target",
-            str(test["info"].get("BUILD_TARGET", test["directory"].name)),
+            target,
         ])
         return configure_command, build_command, binary
 
@@ -649,21 +1007,33 @@ def run_build_plan(configure_command: List[str], build_command: List[str],
                    project_root: Path, artifact: Path, args: argparse.Namespace) -> bool:
     build_stdout = artifact / "build.stdout.log"
     build_stderr = artifact / "build.stderr.log"
-    with build_stdout.open("w", encoding="utf-8") as stdout_stream:
-        with build_stderr.open("w", encoding="utf-8") as stderr_stream:
-            for step, command in [("configure", configure_command), ("build", build_command)]:
-                if not command:
-                    continue
-                print_command(step, command, args.verbose)
-                result = subprocess.run(
-                    command, cwd=str(project_root),
-                    stdout=stdout_stream, stderr=stderr_stream,
-                )
-                if result.returncode != 0:
-                    (artifact / "build_status.txt").write_text("1\n", encoding="utf-8")
-                    return False
-    (artifact / "build_status.txt").write_text("0\n", encoding="utf-8")
-    return True
+    append_run_info(artifact, [f"Build start time: {real_datetime()}"])
+    build_return_code = 0
+    try:
+        with build_stdout.open("w", encoding="utf-8") as stdout_stream:
+            with build_stderr.open("w", encoding="utf-8") as stderr_stream:
+                for step, command in [("configure", configure_command), ("build", build_command)]:
+                    if not command:
+                        continue
+                    print_command(step, command, args.verbose)
+                    result = subprocess.run(
+                        command, cwd=str(project_root),
+                        stdout=stdout_stream, stderr=stderr_stream,
+                    )
+                    if result.returncode != 0:
+                        build_return_code = result.returncode
+                        break
+    except OSError as error:
+        build_return_code = 1
+        append_run_info(artifact, [f"Build error: {error}"])
+    append_run_info(
+        artifact,
+        [
+            f"Build end time: {real_datetime()}",
+            f"Build exit code: {build_return_code}",
+        ],
+    )
+    return build_return_code == 0
 
 
 def latest_artifact(artifact_root: Path, test_id: str) -> Optional[Path]:
@@ -673,6 +1043,15 @@ def latest_artifact(artifact_root: Path, test_id: str) -> Optional[Path]:
         reverse=True,
     )
     return candidates[0] if candidates else None
+
+
+def test_input_directory(project_root: Path, test: Dict[str, Any]) -> Path:
+    configured = test["info"].get("RUN_DIR_REL")
+    if configured:
+        return (project_root / str(configured)).resolve()
+    return Path(test["directory"]).resolve()
+
+
 
 
 def run_check(config: Dict[str, Any], test: Dict[str, Any], artifact: Path,
@@ -689,16 +1068,20 @@ def run_check(config: Dict[str, Any], test: Dict[str, Any], artifact: Path,
         return True, "no check configured"
     if not check_library:
         return False, "CHECK_FUNCTION configured but checks.library is missing"
+    if not getattr(args, "recheck", False):
+        collect_generated_outputs(project_root, test, artifact)
     library = (project_root / str(check_library)).resolve()
-    run_directory = test.get("run_directory")
-    if run_directory is None and test["info"].get("RUN_DIR_REL"):
-        run_directory = (project_root / str(test["info"]["RUN_DIR_REL"])).resolve()
-    if run_directory is None:
-        run_directory = test["directory"]
+    # Tests execute from their source directory so relative inputs remain
+    # available, but all generated outputs and checks belong to the artifact.
+    run_directory = artifact
+    run_stdout = artifact / "run.stdout.log"
+    run_start_epoch = info_epoch(artifact, "Run start time")
+    if run_start_epoch == 0:
+        run_start_epoch = int(run_stdout.stat().st_mtime) if run_stdout.exists() else 0
     command = (
         f"source {shlex.quote(str(library))}; "
-        f"if {check} {shlex.quote(str(run_directory))} 0 "
-        f"{shlex.quote(str(artifact / 'run.stdout.log'))} "
+        f"if {check} {shlex.quote(str(run_directory))} {run_start_epoch} "
+        f"{shlex.quote(str(run_stdout))} "
         f"{shlex.quote(str(artifact / 'run.stderr.log'))}; then rc=0; "
         f"else rc=$?; fi; "
         f"printf '__THUNDER_CHECK_MSG__%s\\n' \"${{REGRESSION_CHECK_MSG:-}}\"; exit $rc"
@@ -796,6 +1179,8 @@ def wait_for_job(job_id: str, test_id: str, status_label: str,
         capture_output=True, text=True
     )
     exit_line = exit_result.stdout.strip().splitlines()[0] if exit_result.stdout.strip() else "0:0"
+    if completed_slurm_state(job_id) == "TIMEOUT":
+        return 124
     return int(exit_line.split(":")[0])
 
 
@@ -803,49 +1188,69 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
              test: Dict[str, Any], artifact: Path, grouped_binary_root: Path,
              build: Dict[str, Any]) -> bool:
     info = test["info"]
+    skip_build = as_bool(info.get("SKIP_BUILD", False))
     run = provider_config(config, test, "run", config.get("run", {}))
     run_mode = str(metadata_value(info, "RUN_MODE", args.mode, run.get("mode", "direct")))
     if as_bool(run.get("force_slurm", False)):
         run_mode = "slurm"
     if args.local:
         run_mode = "direct"
-    configure_command, build_command, binary = build_plan(
-        config, args, project_root, test, build, run_mode == "slurm"
+    initialize_run_info(
+        artifact, test, project_root, args, str(args.mode), run_mode
     )
+    if skip_build:
+        configure_command, build_command = [], []
+        binary = Path("")
+    else:
+        configure_command, build_command, binary = build_plan(
+            config, args, project_root, test, build, run_mode == "slurm"
+        )
     if args.dry_run:
         for build_step in [configure_command, build_command]:
             if build_step:
                 print_command("build", build_step, True)
-    if run_mode != "slurm" and not args.dry_run:
+    if run_mode != "slurm" and not args.dry_run and not skip_build:
         print_status(str(test["id"]), "Building...")
         if not run_build_plan(
             configure_command, build_command, project_root, artifact, args
         ):
+            complete_run_info(artifact, "failed", "build error")
             return False
         if not binary.exists():
-            (artifact / "run_detail.txt").write_text(f"Binary not found: {binary}\n", encoding="utf-8")
+            append_run_info(artifact, [f"Error: Binary not found: {binary}"])
+            complete_run_info(artifact, "failed", "binary not found")
             return False
 
-    run_command = metadata_value(info, "RUN_COMMAND", args.mode)
-    if run_command is None:
-        run_command = run.get("default_command", "{binary}")
+    run_command = run_command_value(info, run, args.mode)
     mapping = placeholders(project_root, grouped_binary_root, test, binary, args)
     command = shell_command(run_command, mapping)
     run_arguments = metadata_value(info, "RUN_ARGS", args.mode)
     if run_arguments:
         command += " " + " ".join(shlex.quote(item) for item in as_list(run_arguments))
+    append_run_info(
+        artifact,
+        [
+            f"Binary: {binary if not skip_build else 'none (build skipped)'}",
+            f"Configure command: {command_text(configure_command) if configure_command else 'none'}",
+            f"Build command: {command_text(build_command) if build_command else 'none'}",
+            f"Run command: {command}",
+        ],
+    )
     environment = os.environ.copy()
     binary_environment = run.get("binary_environment", "THUNDER_BIN")
     if isinstance(binary_environment, dict):
         binary_variable = str(binary_environment.get(test.get("provider"), "THUNDER_BIN"))
     else:
         binary_variable = str(binary_environment)
-    environment[binary_variable] = str(binary)
-    environment["THUNDER_BIN"] = str(binary)
-    environment["RICH_BIN"] = str(binary)
-    environment["STORM_BIN"] = str(binary)
+    if not skip_build:
+        environment[binary_variable] = str(binary)
+        environment["THUNDER_BIN"] = str(binary)
+        environment["RICH_BIN"] = str(binary)
+        environment["STORM_BIN"] = str(binary)
     environment["THUNDER_TEST_ID"] = str(test["id"])
     environment["THUNDER_TEST_DIR"] = str(test["directory"])
+    environment["THUNDER_ARTIFACT_DIR"] = str(artifact)
+    environment["THUNDER_RUN_ROOT"] = str(artifact.parent)
     task_count = metadata_value(
         info, "SLURM_NTASKS", args.mode,
         metadata_value(info, "MPI_NP", args.mode, run.get("tasks")),
@@ -858,16 +1263,11 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
 
     stdout_path = artifact / "run.stdout.log"
     stderr_path = artifact / "run.stderr.log"
-    start_epoch = int(time.time())
-    (artifact / "run_start_epoch.txt").write_text(f"{start_epoch}\n", encoding="utf-8")
-    timeout_value = float(metadata_value(info, "TIMEOUT", args.mode, run.get("timeout", 3600)))
-    run_directory = test["directory"]
-    if info.get("RUN_DIR_REL"):
-        run_directory = (project_root / str(info["RUN_DIR_REL"])).resolve()
+    timeout_value = test_timeout_seconds(info, str(test["id"]), args.mode)
+    run_directory = test_input_directory(project_root, test)
     if not run_directory.is_dir():
-        (artifact / "run_detail.txt").write_text(
-            f"Run directory not found: {run_directory}\n", encoding="utf-8"
-        )
+        append_run_info(artifact, [f"Error: Run directory not found: {run_directory}"])
+        complete_run_info(artifact, "failed", "run directory not found")
         return False
     test["run_directory"] = run_directory
     if args.dry_run and run_mode != "slurm":
@@ -888,28 +1288,42 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
         build_stderr = artifact / "build.stderr.log"
         build_steps = [
             f"if ! {command_text(build_step)} >>{shlex.quote(str(build_stdout))} "
-            f"2>>{shlex.quote(str(build_stderr))}; then "
-            f"echo 1 >{shlex.quote(str(artifact / 'build_status.txt'))}; exit 1; fi"
+            f"2>>{shlex.quote(str(build_stderr))}; then exit 1; fi"
             for build_step in [configure_command, build_command]
             if build_step
         ]
-        export_lines = [
-            f"export {binary_variable}={shlex.quote(str(binary))}",
-            f"export THUNDER_BIN={shlex.quote(str(binary))}",
-            f"export RICH_BIN={shlex.quote(str(binary))}",
-            f"export STORM_BIN={shlex.quote(str(binary))}",
-        ]
+        run_info = run_info_path(artifact)
+        export_lines = [f"export THUNDER_RUN_INFO={shlex.quote(str(run_info))}"]
+        if not skip_build:
+            export_lines.extend([
+                f"export {binary_variable}={shlex.quote(str(binary))}",
+                f"export THUNDER_BIN={shlex.quote(str(binary))}",
+                f"export RICH_BIN={shlex.quote(str(binary))}",
+                f"export STORM_BIN={shlex.quote(str(binary))}",
+            ])
         for key, value in environment.items():
-            if key in config.get("environment", {}) or key in {"SLURM_NTASKS", "MPI_NP"}:
+            if key in config.get("environment", {}) or key in {
+                "SLURM_NTASKS", "MPI_NP", "THUNDER_ARTIFACT_DIR", "THUNDER_RUN_ROOT"
+            }:
                 export_lines.append(f"export {key}={shlex.quote(str(value))}")
 
-        # --- Build job: exclusive, full node for parallel compilation ---
+        build_trap = (
+            "trap 'rc=$?; "
+            "printf \"Build end time: %s\\nBuild exit code: %s\\n\" "
+            "\"$(date --iso-8601=seconds)\" \"$rc\" >>\"$THUNDER_RUN_INFO\"; "
+            "exit \"$rc\"' EXIT"
+        )
         build_wrapped = "; ".join([
             "set -euo pipefail",
-            f"cd {shlex.quote(str(project_root))}",
             *export_lines,
+            build_trap,
+            "printf 'Build start time: %s\\nBuild nodes: %s\\nBuild partition: %s\\nBuild time limit: %s\\n' "
+            "\"$(date --iso-8601=seconds)\" \"${SLURM_JOB_NODELIST:-unknown}\" "
+            "\"${SLURM_JOB_PARTITION:-unknown}\" \"${SLURM_JOB_TIME_LIMIT:-unknown}\" "
+            ">>\"$THUNDER_RUN_INFO\"",
+            shell_module_capture(run_info, "Modules (build job; output of ml)"),
+            f"cd {shlex.quote(str(project_root))}",
             *build_steps,
-            f"echo 0 >{shlex.quote(str(artifact / 'build_status.txt'))}",
         ])
         compile_jobs = args.compile_jobs
         build_job_cmd = [
@@ -919,7 +1333,8 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
             f"--output={build_stdout}",
             f"--error={build_stderr}",
             f"--ntasks={compile_jobs}",
-            "--time=01:00:00",
+            "--time=00:08:00",
+            *slurm_project_args(args),
             *partition_args,
             "--wrap", build_wrapped,
         ]
@@ -954,6 +1369,7 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
             f"--output={stdout_path}",
             f"--error={stderr_path}",
             f"--time={format_slurm_time(timeout_value)}",
+            *slurm_project_args(args),
             *partition_args,
         ]
         if task_count and not has_ntasks_argument:
@@ -966,72 +1382,106 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
         memory_per_cpu = metadata_value(info, "SLURM_MEM_PER_CPU", args.mode)
         if memory_per_cpu:
             run_job_cmd.append(f"--mem-per-cpu={memory_per_cpu}")
-        if as_bool(metadata_value(info, "EXCLUSIVE", args.mode, False)):
+        if exclusive_requested(info, args.mode, extra_slurm_args) and "--exclusive" not in run_job_cmd:
             run_job_cmd.append("--exclusive")
         run_job_cmd.extend(extra_slurm_args)
 
+        binary_check = [] if skip_build else [f"test -x {shlex.quote(str(binary))}"]
+        output_marker = artifact / ".thunder_run_start"
         run_steps = [
             "set -euo pipefail",
-            f"cd {shlex.quote(str(project_root))}",
             *export_lines,
-            f"test -x {shlex.quote(str(binary))}",
+            "trap 'rc=$?; "
+            "printf \"Run end time: %s\\nRun exit code: %s\\n\" "
+            "\"$(date --iso-8601=seconds)\" \"$rc\" >>\"$THUNDER_RUN_INFO\"; "
+            "exit \"$rc\"' EXIT",
+            "printf 'Run start time: %s\\nRun nodes: %s\\nRun partition: %s\\nRun time limit: %s\\n' "
+            "\"$(date --iso-8601=seconds)\" \"${SLURM_JOB_NODELIST:-unknown}\" "
+            "\"${SLURM_JOB_PARTITION:-unknown}\" \"${SLURM_JOB_TIME_LIMIT:-unknown}\" "
+            ">>\"$THUNDER_RUN_INFO\"",
+            shell_module_capture(run_info, "Modules (run job; output of ml)"),
+            f"cd {shlex.quote(str(project_root))}",
+            *binary_check,
+            f"touch {shlex.quote(str(output_marker))}",
             f"cd {shlex.quote(str(run_directory))}",
             "set +e",
             f"{command} >{shlex.quote(str(stdout_path))} 2>{shlex.quote(str(stderr_path))}",
             "rc=$?",
-            f"echo \"$rc\" >{shlex.quote(str(artifact / 'run_exit_code.txt'))}",
-            f"echo \"$(date +%s)\" >{shlex.quote(str(artifact / 'run_end_epoch.txt'))}",
+            shell_collect_outputs(run_directory, artifact, output_marker),
             "set -e",
             "exit \"$rc\"",
         ]
         run_wrapped = "; ".join(run_steps)
         run_job_cmd.extend(["--wrap", run_wrapped])
 
-        print_command("build-job", build_job_cmd, args.verbose)
+        if not skip_build:
+            print_command("build-job", build_job_cmd, args.verbose)
         print_command("run-job", run_job_cmd, args.verbose)
         if args.dry_run:
-            print(f"  {test['id']}: sbatch build (exclusive) → sbatch run (dependency)")
+            if skip_build:
+                print(f"  {test['id']}: sbatch run (build skipped)")
+            else:
+                print(f"  {test['id']}: sbatch build → sbatch run (dependency)")
             return True
 
-        # Submit build job
-        print_status(str(test["id"]), "Waiting (build)...")
-        rc, build_job_id = sbatch_submit(build_job_cmd, project_root, environment)
-        if rc != 0 or not build_job_id:
-            (artifact / "build_status.txt").write_text("1\n", encoding="utf-8")
-            return False
-
-        # Wait for build
-        build_rc = wait_for_job(build_job_id, str(test["id"]), "Building",
-                                str(build_stderr))
-        if build_rc != 0:
-            (artifact / "build_status.txt").write_text("1\n", encoding="utf-8")
-            return False
-
-        # Submit run job with dependency on build
-        run_job_cmd.insert(1, f"--dependency=afterok:{build_job_id}")
+        build_job_id = ""
+        if not skip_build:
+            print_status(str(test["id"]), "Waiting (build)...")
+            rc, build_job_id = sbatch_submit(build_job_cmd, project_root, environment)
+            if rc != 0 or not build_job_id:
+                append_run_info(artifact, ["Error: Build job submission failed"])
+                complete_run_info(artifact, "failed", "build submission failed")
+                return False
+            append_run_info(artifact, [f"Build SLURM job: {build_job_id}"])
+            build_rc = wait_for_job(build_job_id, str(test["id"]), "Building",
+                                    str(build_stderr))
+            if build_rc != 0:
+                complete_run_info(artifact, "failed", "build error", build_rc)
+                return False
+            run_job_cmd.insert(1, f"--dependency=afterok:{build_job_id}")
         print_status(str(test["id"]), "Waiting (run)...")
         rc, run_job_id = sbatch_submit(run_job_cmd, project_root, environment)
         if rc != 0 or not run_job_id:
+            append_run_info(artifact, ["Error: Run job submission failed"])
+            complete_run_info(artifact, "failed", "run submission failed")
             return False
+        append_run_info(artifact, [f"Run SLURM job: {run_job_id}"])
 
         # Wait for run
         return_code = wait_for_job(run_job_id, str(test["id"]), "Running",
                                    str(stdout_path))
     else:
+        append_run_info(
+            artifact,
+            [
+                f"Run start time: {real_datetime()}",
+                f"Run nodes: {os.uname().nodename}",
+                "Run partition: local",
+                f"Run time limit: {format_slurm_time(timeout_value)}",
+                f"Modules (run; output of ml):\n{capture_module_output()}",
+            ],
+        )
         print_status(str(test["id"]), "Running...")
         print_command("run", ["bash", "-lc", command], args.verbose)
+        output_marker = artifact / ".thunder_run_start"
+        output_marker.touch()
         return_code = run_process(
             ["bash", "-lc", command], run_directory, stdout_path, stderr_path,
             timeout_value, environment, args.verbose
         )
-    (artifact / "run_exit_code.txt").write_text(f"{return_code}\n", encoding="utf-8")
-    (artifact / "run_end_epoch.txt").write_text(f"{int(time.time())}\n", encoding="utf-8")
+        subprocess.run(
+            ["bash", "-lc", shell_collect_outputs(run_directory, artifact, output_marker)],
+            check=False,
+        )
     if return_code != 0:
+        complete_run_info(artifact, "failed", "runtime error", return_code)
         return False
     passed, message = run_check(config, test, artifact, project_root, args)
-    (artifact / "check_result.txt").write_text(
-        f"{'PASS' if passed else 'FAIL'}\t{message}\n", encoding="utf-8"
+    append_run_info(
+        artifact,
+        [f"Check result: {'PASS' if passed else 'FAIL'}", f"Check message: {message}"],
     )
+    complete_run_info(artifact, "finished", "PASS" if passed else "check failed", 0)
     return passed
 
 
@@ -1044,24 +1494,28 @@ def list_tests(tests: Iterable[Dict[str, Any]]) -> None:
 
 def failure_reason(artifact: Path) -> Tuple[str, str]:
     """Return (reason, log_path) explaining why a test failed."""
-    detail = artifact / "run_detail.txt"
-    if detail.exists():
-        text = detail.read_text(encoding="utf-8").strip()
-        if "Binary not found" in text:
-            return "build error (binary not found)", str(detail)
-    build_status = artifact / "build_status.txt"
-    if build_status.exists() and build_status.read_text(encoding="utf-8").strip() != "0":
+    error = info_field(artifact, "Error")
+    if "Binary not found" in error:
+        return "build error (binary not found)", str(artifact / "build.stderr.log")
+    if "Build job submission" in error or "Build array submission" in error:
+        return "build submission error", str(artifact / RUN_INFO_FILENAME)
+    if "Run job submission" in error:
+        return "run submission error", str(artifact / RUN_INFO_FILENAME)
+    if "Run directory not found" in error:
+        return "run directory error", str(artifact / RUN_INFO_FILENAME)
+    build_exit = info_field(artifact, "Build exit code")
+    if build_exit and build_exit != "0":
         stderr_log = artifact / "build.stderr.log"
-        return "build error", str(stderr_log if stderr_log.exists() else build_status)
-    run_exit = artifact / "run_exit_code.txt"
-    if run_exit.exists() and run_exit.read_text(encoding="utf-8").strip() != "0":
+        return "build error", str(stderr_log)
+    run_exit = info_field(artifact, "Run exit code")
+    if run_exit and run_exit != "0":
         stderr_log = artifact / "run.stderr.log"
         stdout_log = artifact / "run.stdout.log"
         return "runtime error", str(stderr_log if stderr_log.exists() else stdout_log)
-    check_result = artifact / "check_result.txt"
-    if check_result.exists() and not check_result.read_text(encoding="utf-8").startswith("PASS"):
+    check_result = info_field(artifact, "Check result")
+    if check_result and check_result != "PASS":
         check_log = artifact / "check.stdout.log"
-        return "check failed", str(check_log if check_log.exists() else check_result)
+        return "check failed", str(check_log)
     return "unknown", str(artifact)
 
 
@@ -1089,12 +1543,29 @@ def execute_selected_tests(config: Dict[str, Any], args: argparse.Namespace,
     """Sequential execution (used with --no-concurrent)."""
     run_root.mkdir(parents=True, exist_ok=True)
     results: List[Tuple[str, bool]] = []
+    passed_by_id: Dict[str, bool] = {}
+    selected = ordered_tests_by_dependencies(selected)
     total = len(selected)
     for index, test in enumerate(selected, start=1):
         artifact = run_root / str(test["id"])
         artifact.mkdir(parents=True, exist_ok=True)
         test_config = test["config"]
         test_root = test["project_root"]
+        failed_dependencies = [
+            dependency_id for dependency_id in test_dependencies(test)
+            if not passed_by_id.get(dependency_id, False)
+        ]
+        if failed_dependencies:
+            initialize_run_info(artifact, test, test_root, args, str(args.mode), "blocked")
+            append_run_info(artifact, [
+                "Blocked by failed dependencies: " + ", ".join(failed_dependencies)
+            ])
+            complete_run_info(artifact, "blocked", "dependency failed")
+            passed = False
+            results.append((str(test["id"]), passed))
+            passed_by_id[str(test["id"])] = passed
+            print(f"\r\033[K  \033[31m✗\033[0m {test['id']}: BLOCKED (dependency failed)")
+            continue
         build = provider_config(test_config, test, "build", test_config.get("build", {}))
         if not args.dry_run:
             print_status(str(test["id"]), f"[{index}/{total}] Submitting...")
@@ -1102,11 +1573,8 @@ def execute_selected_tests(config: Dict[str, Any], args: argparse.Namespace,
             test_config, args, test_root, test, artifact, test_root, build
         )
         results.append((str(test["id"]), passed))
+        passed_by_id[str(test["id"])] = passed
         print(f"\r\033[K{format_result(str(test['id']), passed, artifact, args.dry_run)}")
-    (run_root / "summary.txt").write_text(
-        "\n".join(f"{name}\t{'PASS' if passed else 'FAIL'}" for name, passed in results) + "\n",
-        encoding="utf-8",
-    )
     return results
 
 
@@ -1123,15 +1591,20 @@ STATUS_CHECKING = "checking"
 STATUS_PASS = "pass"
 STATUS_FAIL = "fail"
 STATUS_SUBMIT_ERR = "submit_error"
+STATUS_TIMEOUT = "timeout"
+STATUS_BLOCKED = "blocked"
 
-TERMINAL_STATES = {STATUS_PASS, STATUS_FAIL, STATUS_SUBMIT_ERR}
+TERMINAL_STATES = {STATUS_PASS, STATUS_FAIL, STATUS_SUBMIT_ERR, STATUS_TIMEOUT, STATUS_BLOCKED}
 
 
 def set_job_status(job: Dict[str, Any], status: str) -> None:
-    """Set job status. Records end_time when entering a terminal state."""
+    """Set job status and reset the dashboard timer for the new status."""
+    if job.get("status") == status:
+        return
     job["status"] = status
+    job["status_start_time"] = time.time()
     if status in TERMINAL_STATES and "end_time" not in job:
-        job["end_time"] = time.time()
+        job["end_time"] = job["status_start_time"]
         unregister_job_id(job.get("build_job_id", ""))
         unregister_job_id(job.get("run_job_id", ""))
 
@@ -1142,14 +1615,19 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
                            ) -> Optional[Tuple[List[str], List[str], Path, Path, Path]]:
     """Prepare build and run sbatch commands for a test. Returns None on error."""
     info = test["info"]
+    skip_build = as_bool(info.get("SKIP_BUILD", False))
     run = provider_config(config, test, "run", config.get("run", {}))
-    configure_command, build_command, binary = build_plan(
-        config, args, project_root, test, build, True
+    if skip_build:
+        configure_command, build_command = [], []
+        binary = Path("")
+    else:
+        configure_command, build_command, binary = build_plan(
+            config, args, project_root, test, build, True
+        )
+    run_command = run_command_value(info, run, args.mode)
+    build_directory = resolve_build_directory(
+        project_root, str(build.get("build_dir", "build_regression"))
     )
-    run_command = metadata_value(info, "RUN_COMMAND", args.mode)
-    if run_command is None:
-        run_command = run.get("default_command", "{binary}")
-    build_directory = (project_root / str(build.get("build_dir", "build_regression"))).resolve()
     mapping = placeholders(project_root, build_directory, test, binary, args)
     command = shell_command(run_command, mapping)
     run_arguments = metadata_value(info, "RUN_ARGS", args.mode)
@@ -1163,12 +1641,15 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
         binary_variable = str(binary_environment)
 
     environment = os.environ.copy()
-    environment[binary_variable] = str(binary)
-    environment["THUNDER_BIN"] = str(binary)
-    environment["RICH_BIN"] = str(binary)
-    environment["STORM_BIN"] = str(binary)
+    if not skip_build:
+        environment[binary_variable] = str(binary)
+        environment["THUNDER_BIN"] = str(binary)
+        environment["RICH_BIN"] = str(binary)
+        environment["STORM_BIN"] = str(binary)
     environment["THUNDER_TEST_ID"] = str(test["id"])
     environment["THUNDER_TEST_DIR"] = str(test["directory"])
+    environment["THUNDER_ARTIFACT_DIR"] = str(artifact)
+    environment["THUNDER_RUN_ROOT"] = str(artifact.parent)
     task_count = metadata_value(
         info, "SLURM_NTASKS", args.mode,
         metadata_value(info, "MPI_NP", args.mode, run.get("tasks")),
@@ -1181,15 +1662,12 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
 
     stdout_path = artifact / "run.stdout.log"
     stderr_path = artifact / "run.stderr.log"
-    timeout_value = float(metadata_value(info, "TIMEOUT", args.mode, run.get("timeout", 3600)))
-    run_directory = test["directory"]
-    if info.get("RUN_DIR_REL"):
-        run_directory = (project_root / str(info["RUN_DIR_REL"])).resolve()
+    timeout_value = test_timeout_seconds(info, str(test["id"]), args.mode)
+    run_directory = test_input_directory(project_root, test)
     if not run_directory.is_dir():
-        (artifact / "run_detail.txt").write_text(
-            f"Run directory not found: {run_directory}\n", encoding="utf-8"
-        )
+        append_run_info(artifact, [f"Error: Run directory not found: {run_directory}"])
         return None
+    test["run_directory"] = run_directory
 
     sanitized_id = str(test["id"]).replace("/", "_")
     partition_args: List[str] = []
@@ -1204,37 +1682,53 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
     build_stderr = artifact / "build.stderr.log"
     build_steps = [
         f"if ! {command_text(build_step)} >>{shlex.quote(str(build_stdout))} "
-        f"2>>{shlex.quote(str(build_stderr))}; then "
-        f"echo 1 >{shlex.quote(str(artifact / 'build_status.txt'))}; exit 1; fi"
+        f"2>>{shlex.quote(str(build_stderr))}; then exit 1; fi"
         for build_step in [configure_command, build_command]
         if build_step
     ]
-    export_lines = [
-        f"export {binary_variable}={shlex.quote(str(binary))}",
-        f"export THUNDER_BIN={shlex.quote(str(binary))}",
-        f"export RICH_BIN={shlex.quote(str(binary))}",
-        f"export STORM_BIN={shlex.quote(str(binary))}",
-    ]
+    run_info = run_info_path(artifact)
+    export_lines = [f"export THUNDER_RUN_INFO={shlex.quote(str(run_info))}"]
+    if not skip_build:
+        export_lines.extend([
+            f"export {binary_variable}={shlex.quote(str(binary))}",
+            f"export THUNDER_BIN={shlex.quote(str(binary))}",
+            f"export RICH_BIN={shlex.quote(str(binary))}",
+            f"export STORM_BIN={shlex.quote(str(binary))}",
+        ])
     for key, value in environment.items():
-        if key in config.get("environment", {}) or key in {"SLURM_NTASKS", "MPI_NP"}:
+        if key in config.get("environment", {}) or key in {
+            "SLURM_NTASKS", "MPI_NP", "THUNDER_ARTIFACT_DIR", "THUNDER_RUN_ROOT"
+        }:
             export_lines.append(f"export {key}={shlex.quote(str(value))}")
 
+    build_trap = (
+        "trap 'rc=$?; "
+        "printf \"Build end time: %s\\nBuild exit code: %s\\n\" "
+        "\"$(date --iso-8601=seconds)\" \"$rc\" >>\"$THUNDER_RUN_INFO\"; "
+        "exit \"$rc\"' EXIT"
+    )
     build_wrapped = "; ".join([
         "set -euo pipefail",
-        f"cd {shlex.quote(str(project_root))}",
         *export_lines,
+        build_trap,
+        "printf 'Build start time: %s\\nBuild nodes: %s\\nBuild partition: %s\\nBuild time limit: %s\\n' "
+        "\"$(date --iso-8601=seconds)\" \"${SLURM_JOB_NODELIST:-unknown}\" "
+        "\"${SLURM_JOB_PARTITION:-unknown}\" \"${SLURM_JOB_TIME_LIMIT:-unknown}\" "
+        ">>\"$THUNDER_RUN_INFO\"",
+        shell_module_capture(run_info, "Modules (build job; output of ml)"),
+        f"cd {shlex.quote(str(project_root))}",
         *build_steps,
-        f"echo 0 >{shlex.quote(str(artifact / 'build_status.txt'))}",
     ])
     compile_jobs = args.compile_jobs
-    build_job_cmd = [
+    build_job_cmd = [] if skip_build else [
         "sbatch",
         f"--job-name=thunder_build_{sanitized_id}",
         f"--chdir={project_root}",
         f"--output={build_stdout}",
         f"--error={build_stderr}",
         f"--ntasks={compile_jobs}",
-        "--time=01:00:00",
+        "--time=00:08:00",
+        *slurm_project_args(args),
         *partition_args,
         "--wrap", build_wrapped,
     ]
@@ -1280,6 +1774,7 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
         f"--output={stdout_path}",
         f"--error={stderr_path}",
         f"--time={format_slurm_time(timeout_value)}",
+        *slurm_project_args(args),
         *partition_args,
     ]
     if task_count and not has_ntasks_argument:
@@ -1298,27 +1793,38 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
                 node_count = max(int(node_count), required_nodes)
             else:
                 node_count = required_nodes
-        if "--exclusive" not in extra_slurm_args:
+        if exclusive_requested(info, args.mode, extra_slurm_args) and "--exclusive" not in run_job_cmd:
             run_job_cmd.append("--exclusive")
     if node_count:
         run_job_cmd.append(f"--nodes={node_count}")
     if memory_per_cpu:
         run_job_cmd.append(f"--mem-per-cpu={memory_per_cpu}")
-    if as_bool(metadata_value(info, "EXCLUSIVE", args.mode, False)):
+    if exclusive_requested(info, args.mode, extra_slurm_args) and "--exclusive" not in run_job_cmd:
         run_job_cmd.append("--exclusive")
     run_job_cmd.extend(extra_slurm_args)
 
+    binary_check = [] if skip_build else [f"test -x {shlex.quote(str(binary))}"]
+    output_marker = artifact / ".thunder_run_start"
     run_steps = [
         "set -euo pipefail",
-        f"cd {shlex.quote(str(project_root))}",
         *export_lines,
-        f"test -x {shlex.quote(str(binary))}",
+        "trap 'rc=$?; "
+        "printf \"Run end time: %s\\nRun exit code: %s\\n\" "
+        "\"$(date --iso-8601=seconds)\" \"$rc\" >>\"$THUNDER_RUN_INFO\"; "
+        "exit \"$rc\"' EXIT",
+        "printf 'Run start time: %s\\nRun nodes: %s\\nRun partition: %s\\nRun time limit: %s\\n' "
+        "\"$(date --iso-8601=seconds)\" \"${SLURM_JOB_NODELIST:-unknown}\" "
+        "\"${SLURM_JOB_PARTITION:-unknown}\" \"${SLURM_JOB_TIME_LIMIT:-unknown}\" "
+        ">>\"$THUNDER_RUN_INFO\"",
+        shell_module_capture(run_info, "Modules (run job; output of ml)"),
+        f"cd {shlex.quote(str(project_root))}",
+        *binary_check,
+        f"touch {shlex.quote(str(output_marker))}",
         f"cd {shlex.quote(str(run_directory))}",
         "set +e",
         f"{command} >{shlex.quote(str(stdout_path))} 2>{shlex.quote(str(stderr_path))}",
         "rc=$?",
-        f"echo \"$rc\" >{shlex.quote(str(artifact / 'run_exit_code.txt'))}",
-        f"echo \"$(date +%s)\" >{shlex.quote(str(artifact / 'run_end_epoch.txt'))}",
+        shell_collect_outputs(run_directory, artifact, output_marker),
         "set -e",
         "exit \"$rc\"",
     ]
@@ -1328,8 +1834,15 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
     test["_environment"] = environment
     test["_build_stderr"] = str(build_stderr)
     test["_stdout_path"] = str(stdout_path)
+    test["_run_info"] = str(run_info)
     test["_run_cores"] = int(task_count) if task_count else 1
     test["_run_nodes"] = int(node_count) if node_count else 0
+    test["_partition"] = (
+        args.partition
+        or metadata_value(info, "SLURM_PARTITION", args.mode, None)
+        or "default"
+    )
+    test["_timeout_seconds"] = timeout_value
     return build_job_cmd, run_job_cmd, binary, build_stderr, stdout_path
 
 
@@ -1346,15 +1859,19 @@ def submit_test_jobs(config: Dict[str, Any], args: argparse.Namespace,
 
     rc, build_job_id = sbatch_submit(build_job_cmd, project_root, env)
     if rc != 0 or not build_job_id:
-        (artifact / "build_status.txt").write_text("1\n", encoding="utf-8")
+        append_run_info(artifact, ["Error: Build job submission failed"])
+        complete_run_info(artifact, "failed", "build submission failed")
         return "", "", "build submission failed"
 
     run_job_cmd.insert(1, f"--dependency=afterok:{build_job_id}")
+    append_run_info(artifact, [f"Build SLURM job: {build_job_id}"])
     rc, run_job_id = sbatch_submit(run_job_cmd, project_root, env)
     if rc != 0 or not run_job_id:
+        append_run_info(artifact, ["Error: Run job submission failed"])
+        complete_run_info(artifact, "failed", "run submission failed")
         return build_job_id, "", "run submission failed"
 
-    (artifact / "run_start_epoch.txt").write_text(f"{int(time.time())}\n", encoding="utf-8")
+    append_run_info(artifact, [f"Run SLURM job: {run_job_id}"])
     return build_job_id, run_job_id, ""
 
 
@@ -1364,6 +1881,36 @@ def cancel_run_job(run_job_id: str) -> None:
         return
     subprocess.run(["scancel", run_job_id],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def completed_slurm_state(job_id: str) -> str:
+    if not job_id:
+        return ""
+    result = subprocess.run(
+        ["sacct", "-j", job_id, "--format=State", "-n", "-P", "--allocations"],
+        capture_output=True, text=True
+    )
+    states = [line.strip().split("|")[0].split("+")[0] for line in result.stdout.splitlines()
+              if line.strip()]
+    return states[0] if states else ""
+
+
+def completed_slurm_exit_code(job_id: str) -> int:
+    """Return the allocation's exit code after a SLURM job leaves squeue."""
+    if not job_id:
+        return 1
+    result = subprocess.run(
+        ["sacct", "-j", job_id, "--format=ExitCode", "-n", "-P", "--allocations"],
+        capture_output=True, text=True,
+    )
+    for line in result.stdout.splitlines():
+        value = line.strip().split("|")[0]
+        if value:
+            try:
+                return int(value.split(":", 1)[0])
+            except ValueError:
+                return 1
+    return 1
 
 
 def poll_job_states(jobs: List[Dict[str, Any]]) -> None:
@@ -1396,32 +1943,105 @@ def poll_job_states(jobs: List[Dict[str, Any]]) -> None:
         build_state = states.get(build_id, "")
         run_state = states.get(run_id, "")
 
+        # squeue can briefly retain a stale PENDING state after an array task
+        # has finished, and it does not report completed jobs at all.  Always
+        # reconcile those states with sacct before leaving a job queued.
+        if build_id and build_state in ("PENDING", "CONFIGURING", "COMPLETING"):
+            accounted_build_state = completed_slurm_state(build_id)
+            if accounted_build_state and accounted_build_state != "PENDING":
+                build_state = ""
+        if run_id and run_state in ("PENDING", "CONFIGURING", "COMPLETING"):
+            accounted_run_state = completed_slurm_state(run_id)
+            if accounted_run_state and accounted_run_state != "PENDING":
+                run_state = ""
+
+        if not build_id and run_id:
+            if run_state == "PENDING":
+                set_job_status(job, STATUS_WAIT_RUN)
+            elif run_state == "RUNNING":
+                set_job_status(job, STATUS_RUNNING)
+            elif run_state == "TIMEOUT":
+                job["failure_stage"] = "runtime"
+                complete_run_info(job["artifact"], "timeout", "timeout", 124)
+                set_job_status(job, STATUS_TIMEOUT)
+            elif run_state in ("FAILED", "CANCELLED", "NODE_FAIL", "OUT_OF_MEMORY"):
+                job["failure_stage"] = "runtime"
+                complete_run_info(job["artifact"], "failed", "runtime error",
+                                  completed_slurm_exit_code(run_id))
+                set_job_status(job, STATUS_FAIL)
+            elif not run_state:
+                completed_state = completed_slurm_state(run_id)
+                if completed_state == "COMPLETED":
+                    set_job_status(job, STATUS_CHECKING)
+                elif completed_state == "TIMEOUT":
+                    job["failure_stage"] = "runtime"
+                    complete_run_info(job["artifact"], "timeout", "timeout", 124)
+                    set_job_status(job, STATUS_TIMEOUT)
+                elif completed_state in ("FAILED", "CANCELLED", "NODE_FAIL", "OUT_OF_MEMORY"):
+                    job["failure_stage"] = "runtime"
+                    complete_run_info(job["artifact"], "failed", "runtime error",
+                                      completed_slurm_exit_code(run_id))
+                    set_job_status(job, STATUS_FAIL)
+            continue
+
         if build_id and build_state == "PENDING":
-            job["status"] = STATUS_QUEUED
+            set_job_status(job, STATUS_QUEUED)
         elif build_id and build_state == "RUNNING":
-            job["status"] = STATUS_BUILDING
+            set_job_status(job, STATUS_BUILDING)
         elif build_id and build_state in ("FAILED", "CANCELLED", "TIMEOUT",
                                           "NODE_FAIL", "OUT_OF_MEMORY"):
             cancel_run_job(run_id)
+            job["failure_stage"] = "build"
+            append_run_info(job["artifact"], [
+                f"Build SLURM state: {build_state}",
+                "Build exit code: 1",
+            ])
+            complete_run_info(job["artifact"], "failed", "build error", 1)
             set_job_status(job, STATUS_FAIL)
             continue
         elif build_id and not build_state:
-            build_status_file = job["artifact"] / "build_status.txt"
-            if build_status_file.exists():
-                if build_status_file.read_text(encoding="utf-8").strip() != "0":
-                    cancel_run_job(run_id)
-                    set_job_status(job, STATUS_FAIL)
-                    continue
-            if run_id and run_state == "PENDING":
-                job["status"] = STATUS_WAIT_RUN
-            elif run_id and run_state == "RUNNING":
-                job["status"] = STATUS_RUNNING
-            elif run_id and run_state in ("FAILED", "CANCELLED", "TIMEOUT",
-                                          "NODE_FAIL", "OUT_OF_MEMORY"):
+            completed_build_state = completed_slurm_state(build_id)
+            if completed_build_state and completed_build_state != "COMPLETED":
+                cancel_run_job(run_id)
+                job["failure_stage"] = "build"
+                build_rc = completed_slurm_exit_code(build_id)
+                append_run_info(job["artifact"], [
+                    f"Build SLURM state: {completed_build_state}",
+                    f"Build exit code: {build_rc}",
+                ])
+                complete_run_info(job["artifact"], "failed", "build error", build_rc)
                 set_job_status(job, STATUS_FAIL)
-            elif run_id and not run_state and job["status"] in (
-                    STATUS_BUILDING, STATUS_WAIT_RUN, STATUS_RUNNING):
-                job["status"] = STATUS_CHECKING
+                continue
+            if completed_build_state == "COMPLETED":
+                if run_id and run_state == "PENDING":
+                    set_job_status(job, STATUS_WAIT_RUN)
+                elif run_id and run_state == "RUNNING":
+                    set_job_status(job, STATUS_RUNNING)
+                elif run_id and run_state == "TIMEOUT":
+                    job["failure_stage"] = "runtime"
+                    complete_run_info(job["artifact"], "timeout", "timeout", 124)
+                    set_job_status(job, STATUS_TIMEOUT)
+                elif run_id and run_state in ("FAILED", "CANCELLED",
+                                              "NODE_FAIL", "OUT_OF_MEMORY"):
+                    job["failure_stage"] = "runtime"
+                    complete_run_info(job["artifact"], "failed", "runtime error",
+                                      completed_slurm_exit_code(run_id))
+                    set_job_status(job, STATUS_FAIL)
+                elif run_id and not run_state and job["status"] in (
+                        STATUS_BUILDING, STATUS_WAIT_RUN, STATUS_RUNNING):
+                    completed_state = completed_slurm_state(run_id)
+                    if completed_state == "TIMEOUT":
+                        job["failure_stage"] = "runtime"
+                        complete_run_info(job["artifact"], "timeout", "timeout", 124)
+                        set_job_status(job, STATUS_TIMEOUT)
+                    elif completed_state == "COMPLETED":
+                        set_job_status(job, STATUS_CHECKING)
+                    elif completed_state in ("FAILED", "CANCELLED",
+                                             "NODE_FAIL", "OUT_OF_MEMORY"):
+                        job["failure_stage"] = "runtime"
+                        complete_run_info(job["artifact"], "failed", "runtime error",
+                                          completed_slurm_exit_code(run_id))
+                        set_job_status(job, STATUS_FAIL)
 
 
 def format_elapsed(seconds: float) -> str:
@@ -1435,6 +2055,12 @@ def format_elapsed(seconds: float) -> str:
     return f"{secs}s"
 
 
+def _ansi_extra(s: str) -> int:
+    """Return the number of invisible ANSI escape bytes in a string."""
+    import re as _re
+    return len(s) - len(_re.sub(r'\033\[[0-9;]*m', '', s))
+
+
 def status_display(status: str) -> str:
     """Return colored status string for dashboard."""
     if status == STATUS_PENDING:
@@ -1446,7 +2072,7 @@ def status_display(status: str) -> str:
     if status == STATUS_WAIT_RUN:
         return "\033[33mWaiting (run)\033[0m"
     if status == STATUS_RUNNING:
-        return "\033[34mRunning\033[0m"
+        return "\033[38;5;208mRunning\033[0m"
     if status == STATUS_CHECKING:
         return "\033[35mChecking\033[0m"
     if status == STATUS_PASS:
@@ -1455,27 +2081,33 @@ def status_display(status: str) -> str:
         return "\033[31m✗ FAIL\033[0m"
     if status == STATUS_SUBMIT_ERR:
         return "\033[31m✗ SUBMIT ERROR\033[0m"
+    if status == STATUS_TIMEOUT:
+        return "\033[31mTimeout\033[0m"
+    if status == STATUS_BLOCKED:
+        return "\033[31mBlocked\033[0m"
     return status
 
 
 def job_log_path(job: Dict[str, Any]) -> str:
     """Return the relevant log path for a failed job."""
     artifact = job["artifact"]
-    build_status = artifact / "build_status.txt"
-    if build_status.exists() and build_status.read_text(encoding="utf-8").strip() != "0":
+    failure_stage = job.get("failure_stage")
+    if failure_stage == "build":
         return str(artifact / "build.stderr.log")
-    run_exit = artifact / "run_exit_code.txt"
-    if run_exit.exists() and run_exit.read_text(encoding="utf-8").strip() != "0":
+    if failure_stage == "runtime":
         return str(artifact / "run.stderr.log")
-    detail = artifact / "run_detail.txt"
-    if detail.exists():
-        return str(detail)
+    if failure_stage == "check":
+        return str(artifact / "check.stdout.log")
+    if info_field(artifact, "Build exit code") not in ("", "0"):
+        return str(artifact / "build.stderr.log")
+    if info_field(artifact, "Run exit code") not in ("", "0"):
+        return str(artifact / "run.stderr.log")
     return str(artifact)
 
 
 def draw_dashboard(jobs: List[Dict[str, Any]], first_draw: bool = False) -> int:
     """Draw/redraw the live dashboard. Returns number of lines drawn."""
-    col_test = 30
+    col_test = max(30, max((len(str(j["test"]["id"])) for j in jobs), default=30))
     col_origin = 8
     col_status = 18
     col_time = 9
@@ -1505,13 +2137,12 @@ def draw_dashboard(jobs: List[Dict[str, Any]], first_draw: bool = False) -> int:
 
     for job in jobs:
         test_id = str(job["test"]["id"])
-        if len(test_id) > col_test:
-            test_id = test_id[:col_test - 2] + ".."
         end_time = job.get("end_time")
         if end_time:
             elapsed = format_elapsed(end_time - job["start_time"])
         else:
-            elapsed = format_elapsed(time.time() - job["start_time"])
+            status_start_time = job.get("status_start_time", job["start_time"])
+            elapsed = format_elapsed(time.time() - status_start_time)
         status_str = status_display(job["status"])
         cores = job.get("cores", 1)
         nodes = job.get("nodes", 0)
@@ -1520,19 +2151,21 @@ def draw_dashboard(jobs: List[Dict[str, Any]], first_draw: bool = False) -> int:
         origin = job["test"].get("context_name", "root")
         origin_str = origin if origin != "root" else ""
         log_col = ""
-        if job["status"] in (STATUS_FAIL, STATUS_SUBMIT_ERR):
+        if job["status"] in (STATUS_FAIL, STATUS_SUBMIT_ERR, STATUS_TIMEOUT, STATUS_BLOCKED):
             log_col = f"\033[2m{job_log_path(job)}\033[0m"
         line = f"\033[K  {test_id:<{col_test}}"
         if has_subproject:
             line += f" {origin_str:<{col_origin}}"
-        line += f" {status_str:<{col_status + 9}} {elapsed:<{col_time}} {cores_str:<{col_cores}}"
+        line += f" {status_str:<{col_status + _ansi_extra(status_str)}} {elapsed:<{col_time}} {cores_str:<{col_cores}}"
         if has_mpi:
             line += f" {nodes_str:<{col_nodes}}"
         line += f" {log_col}\n"
         sys.stdout.write(line)
 
     pass_count = sum(1 for j in jobs if j["status"] == STATUS_PASS)
-    fail_count = sum(1 for j in jobs if j["status"] in (STATUS_FAIL, STATUS_SUBMIT_ERR))
+    fail_count = sum(1 for j in jobs if j["status"] in (
+        STATUS_FAIL, STATUS_SUBMIT_ERR, STATUS_TIMEOUT, STATUS_BLOCKED
+    ))
     active_count = len(jobs) - pass_count - fail_count
     footer = f"  \033[32m{pass_count} passed\033[0m, \033[31m{fail_count} failed\033[0m, {active_count} active"
     sys.stdout.write(f"\033[K{footer}\n")
@@ -1551,16 +2184,34 @@ def run_checks_for_jobs(jobs: List[Dict[str, Any]], config: Dict[str, Any],
         test_config = test["config"]
         project_root = test["project_root"]
 
-        run_exit_file = artifact / "run_exit_code.txt"
-        if run_exit_file.exists():
-            rc = run_exit_file.read_text(encoding="utf-8").strip()
-            if rc != "0":
-                set_job_status(job, STATUS_FAIL)
-                continue
+        run_job_id = job.get("run_job_id", "")
+        run_state = completed_slurm_state(run_job_id)
+        run_exit_code = completed_slurm_exit_code(run_job_id)
+        if run_state != "COMPLETED" or run_exit_code != 0:
+            job["failure_stage"] = "runtime"
+            append_run_info(artifact, [
+                f"Run SLURM state: {run_state or 'unknown'}",
+                f"Run exit code: {run_exit_code}",
+            ])
+            complete_run_info(artifact, "failed", "runtime error", run_exit_code)
+            set_job_status(job, STATUS_FAIL)
+            continue
 
         passed, message = run_check(test_config, test, artifact, project_root, args)
-        (artifact / "check_result.txt").write_text(
-            f"{'PASS' if passed else 'FAIL'}\t{message}\n", encoding="utf-8"
+        append_run_info(
+            artifact,
+            [
+                f"Check result: {'PASS' if passed else 'FAIL'}",
+                f"Check message: {message}",
+            ],
+        )
+        if not passed:
+            job["failure_stage"] = "check"
+        complete_run_info(
+            artifact,
+            "finished" if passed else "failed",
+            "PASS" if passed else "check failed",
+            0,
         )
         set_job_status(job, STATUS_PASS if passed else STATUS_FAIL)
 
@@ -1593,6 +2244,9 @@ def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
                 if hasattr(args, profile_dest):
                     saved_profiles[profile_dest] = getattr(args, profile_dest)
                     setattr(args, profile_dest, phase_profile)
+        initialize_run_info(
+            artifact, test, test_root, args, str(args.mode), "slurm"
+        )
         try:
             result = prepare_slurm_commands(test_config, args, test_root, test, artifact, build)
         finally:
@@ -1610,17 +2264,32 @@ def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
             "run_job_cmd": None,
             "cores": 1,
             "nodes": 0,
+            "build_task_index": None,
         }
         if result is None:
+            complete_run_info(artifact, "failed", "SLURM preparation failed")
             set_job_status(job_entry, STATUS_SUBMIT_ERR)
         else:
             build_job_cmd, run_job_cmd, binary, build_stderr, stdout_path = result
             job_entry["run_job_cmd"] = run_job_cmd
             job_entry["cores"] = test.get("_run_cores", 1)
             job_entry["nodes"] = test.get("_run_nodes", 0)
-            # Extract the --wrap content from the build command
-            wrap_idx = build_job_cmd.index("--wrap")
-            build_scripts.append(build_job_cmd[wrap_idx + 1])
+            append_run_info(
+                artifact,
+                [
+                    f"Binary: {binary}",
+                    f"Configure command: {command_text(build_job_cmd) if build_job_cmd else 'none'}",
+                    f"Run command: {command_text(run_job_cmd) if run_job_cmd else 'none'}",
+                    f"Requested cores: {job_entry['cores']}",
+                    f"Requested nodes: {job_entry['nodes'] or 'automatic'}",
+                    f"Partition: {test.get('_partition', 'default')}",
+                    f"Run time limit: {format_slurm_time(test.get('_timeout_seconds', 0))}",
+                ],
+            )
+            if build_job_cmd:
+                job_entry["build_task_index"] = len(build_scripts)
+                wrap_idx = build_job_cmd.index("--wrap")
+                build_scripts.append(build_job_cmd[wrap_idx + 1])
         jobs.append(job_entry)
 
     # Write dispatch script for the array job
@@ -1641,47 +2310,48 @@ def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
 
     # Submit build array job
     num_tasks = len(build_scripts)
-    if num_tasks == 0:
-        draw_dashboard(jobs, first_draw=True)
-        return [(str(j["test"]["id"]), False) for j in jobs]
-
-    array_spec = f"0-{num_tasks - 1}"
-    if max_concurrent > 0:
-        array_spec += f"%{max_concurrent}"
-
-    compile_jobs = args.compile_jobs
-    build_array_cmd = [
-        "sbatch",
-        f"--array={array_spec}",
-        f"--job-name=thunder_build",
-        f"--chdir={project_root}",
-        f"--output={run_root}/%a_build.out",
-        f"--error={run_root}/%a_build.err",
-        f"--ntasks={compile_jobs}",
-        "--time=01:00:00",
-        *partition_args,
-        str(dispatch_script),
-    ]
-
     env = os.environ.copy()
-    rc, array_job_id = sbatch_submit(build_array_cmd, project_root, env)
-    if rc != 0 or not array_job_id:
-        for job in jobs:
-            if job["status"] != STATUS_SUBMIT_ERR:
-                set_job_status(job, STATUS_SUBMIT_ERR)
-        draw_dashboard(jobs, first_draw=True)
-        return [(str(j["test"]["id"]), False) for j in jobs]
+    array_job_id = ""
+    if num_tasks > 0:
+        array_spec = f"0-{num_tasks - 1}"
+        if max_concurrent > 0:
+            array_spec += f"%{max_concurrent}"
+        compile_jobs = args.compile_jobs
+        build_array_cmd = [
+            "sbatch",
+            f"--array={array_spec}",
+            f"--job-name=thunder_build",
+            f"--chdir={project_root}",
+            "--output=/dev/null",
+            "--error=/dev/null",
+            f"--ntasks={compile_jobs}",
+            "--time=00:08:00",
+            *slurm_project_args(args),
+            *partition_args,
+            str(dispatch_script),
+        ]
+        rc, array_job_id = sbatch_submit(build_array_cmd, project_root, env)
+        if rc != 0 or not array_job_id:
+            for job in jobs:
+                if job["status"] != STATUS_SUBMIT_ERR:
+                    append_run_info(job["artifact"], ["Error: Build array submission failed"])
+                    complete_run_info(job["artifact"], "failed", "build submission failed")
+                    set_job_status(job, STATUS_SUBMIT_ERR)
+            draw_dashboard(jobs, first_draw=True)
+            return [(str(j["test"]["id"]), False) for j in jobs]
+    dispatch_script.unlink(missing_ok=True)
 
     # Set build job IDs and submit run jobs with dependency on array tasks
     start_time = time.time()
     for job in jobs:
-        if job["status"] == STATUS_SUBMIT_ERR:
+        if job["status"] == STATUS_SUBMIT_ERR or job["build_task_index"] is None:
             continue
-        idx = job["index"]
+        idx = job["build_task_index"]
         task_job_id = f"{array_job_id}_{idx}"
         job["build_job_id"] = task_job_id
-        job["status"] = STATUS_QUEUED
         job["start_time"] = start_time
+        append_run_info(job["artifact"], [f"Build SLURM job: {task_job_id}"])
+        set_job_status(job, STATUS_QUEUED)
 
         run_job_cmd = job["run_job_cmd"]
         if run_job_cmd:
@@ -1689,29 +2359,67 @@ def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
             test_env = job["test"].get("_environment", env)
             rc2, run_job_id = sbatch_submit(run_job_cmd, project_root, test_env)
             if rc2 != 0 or not run_job_id:
+                append_run_info(job["artifact"], ["Error: Run job submission failed"])
+                complete_run_info(job["artifact"], "failed", "run submission failed")
                 set_job_status(job, STATUS_SUBMIT_ERR)
             else:
                 job["run_job_id"] = run_job_id
+                append_run_info(job["artifact"], [f"Run SLURM job: {run_job_id}"])
+
+    jobs_by_id = {str(job["test"]["id"]): job for job in jobs}
+
+    def schedule_ready_build_free_tests() -> None:
+        for job in jobs:
+            if job["status"] != STATUS_PENDING or job["build_task_index"] is not None:
+                continue
+            dependency_statuses = {
+                test_id: dependency_job["status"]
+                for test_id, dependency_job in jobs_by_id.items()
+            }
+            outcome, failed_dependencies = dependency_outcome(
+                job["test"], dependency_statuses
+            )
+            if outcome == "blocked":
+                append_run_info(job["artifact"], [
+                    "Blocked by failed dependencies: " + ", ".join(failed_dependencies)
+                ])
+                complete_run_info(job["artifact"], "blocked", "dependency failed")
+                set_job_status(job, STATUS_BLOCKED)
+                continue
+            if outcome == "waiting":
+                continue
+            run_job_cmd = job["run_job_cmd"]
+            if not run_job_cmd:
+                complete_run_info(job["artifact"], "failed", "run command missing")
+                set_job_status(job, STATUS_SUBMIT_ERR)
+                continue
+            test_env = job["test"].get("_environment", env)
+            rc2, run_job_id = sbatch_submit(run_job_cmd, project_root, test_env)
+            if rc2 != 0 or not run_job_id:
+                append_run_info(job["artifact"], ["Error: Run job submission failed"])
+                complete_run_info(job["artifact"], "failed", "run submission failed")
+                set_job_status(job, STATUS_SUBMIT_ERR)
+            else:
+                job["run_job_id"] = run_job_id
+                append_run_info(job["artifact"], [f"Run SLURM job: {run_job_id}"])
+                set_job_status(job, STATUS_WAIT_RUN)
 
     # Dashboard poll loop
+    schedule_ready_build_free_tests()
     draw_dashboard(jobs, first_draw=True)
     while True:
         time.sleep(3)
         poll_job_states(jobs)
         run_checks_for_jobs(jobs, config, args)
+        schedule_ready_build_free_tests()
         draw_dashboard(jobs)
         if all(j["status"] in TERMINAL_STATES for j in jobs):
             break
 
-    # Write summary
     results: List[Tuple[str, bool]] = []
     for job in jobs:
         passed = job["status"] == STATUS_PASS
         results.append((str(job["test"]["id"]), passed))
-    (run_root / "summary.txt").write_text(
-        "\n".join(f"{name}\t{'PASS' if p else 'FAIL'}" for name, p in results) + "\n",
-        encoding="utf-8",
-    )
     return results
 
 
@@ -1876,13 +2584,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not phase_results:
         raise ThunderError("No tests selected")
     run_root.mkdir(parents=True, exist_ok=True)
-    (run_root / "summary.txt").write_text(
-        "\n".join(
-            f"{name}\t{'PASS' if passed else 'FAIL'}"
-            for name, passed in phase_results
-        ) + "\n",
-        encoding="utf-8",
-    )
     success = all(passed for _, passed in phase_results)
     total_pass = sum(1 for _, passed in phase_results if passed)
     total_fail = len(phase_results) - total_pass
@@ -1897,9 +2598,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not passed:
                 print(f"    \033[31m✗\033[0m {name}")
     print(f"{'═' * 40}\n")
-    if success and not args.keep_artifacts and not args.dry_run:
-        import shutil
-        shutil.rmtree(run_root)
     return 0 if success else 1
 
 
