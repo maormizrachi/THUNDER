@@ -1603,6 +1603,8 @@ def set_job_status(job: Dict[str, Any], status: str) -> None:
         return
     job["status"] = status
     job["status_start_time"] = time.time()
+    if status == STATUS_RUNNING and "run_start_time" not in job:
+        job["run_start_time"] = job["status_start_time"]
     if status in TERMINAL_STATES and "end_time" not in job:
         job["end_time"] = job["status_start_time"]
         unregister_job_id(job.get("build_job_id", ""))
@@ -1913,6 +1915,13 @@ def completed_slurm_exit_code(job_id: str) -> int:
     return 1
 
 
+ACTIVE_SLURM_STATES = {"PENDING", "CONFIGURING", "RUNNING", "COMPLETING"}
+TERMINAL_SLURM_STATES = {
+    "COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL",
+    "PREEMPTED", "OUT_OF_MEMORY",
+}
+
+
 def poll_job_states(jobs: List[Dict[str, Any]]) -> None:
     """Poll all SLURM jobs in a single squeue call and update statuses."""
     all_ids = []
@@ -1943,17 +1952,22 @@ def poll_job_states(jobs: List[Dict[str, Any]]) -> None:
         build_state = states.get(build_id, "")
         run_state = states.get(run_id, "")
 
-        # squeue can briefly retain a stale PENDING state after an array task
-        # has finished, and it does not report completed jobs at all.  Always
-        # reconcile those states with sacct before leaving a job queued.
+        # squeue and sacct are updated asynchronously, especially for array
+        # elements.  A task may disappear from squeue while sacct still says
+        # RUNNING/COMPLETING.  Never interpret that transient state as a build
+        # failure; only terminal sacct states may drive failure handling.
         if build_id and build_state in ("PENDING", "CONFIGURING", "COMPLETING"):
             accounted_build_state = completed_slurm_state(build_id)
-            if accounted_build_state and accounted_build_state != "PENDING":
+            if accounted_build_state in TERMINAL_SLURM_STATES:
                 build_state = ""
+            elif accounted_build_state in ACTIVE_SLURM_STATES:
+                build_state = accounted_build_state
         if run_id and run_state in ("PENDING", "CONFIGURING", "COMPLETING"):
             accounted_run_state = completed_slurm_state(run_id)
-            if accounted_run_state and accounted_run_state != "PENDING":
+            if accounted_run_state in TERMINAL_SLURM_STATES:
                 run_state = ""
+            elif accounted_run_state in ACTIVE_SLURM_STATES:
+                run_state = accounted_run_state
 
         if not build_id and run_id:
             if run_state == "PENDING":
@@ -2001,7 +2015,12 @@ def poll_job_states(jobs: List[Dict[str, Any]]) -> None:
             continue
         elif build_id and not build_state:
             completed_build_state = completed_slurm_state(build_id)
-            if completed_build_state and completed_build_state != "COMPLETED":
+            if completed_build_state in ACTIVE_SLURM_STATES:
+                # sacct may lag behind the build wrapper's exit record. Keep
+                # the job active and wait for a terminal accounting state.
+                set_job_status(job, STATUS_BUILDING)
+                continue
+            if completed_build_state in TERMINAL_SLURM_STATES and completed_build_state != "COMPLETED":
                 cancel_run_job(run_id)
                 job["failure_stage"] = "build"
                 build_rc = completed_slurm_exit_code(build_id)
@@ -2139,7 +2158,8 @@ def draw_dashboard(jobs: List[Dict[str, Any]], first_draw: bool = False) -> int:
         test_id = str(job["test"]["id"])
         end_time = job.get("end_time")
         if end_time:
-            elapsed = format_elapsed(end_time - job["start_time"])
+            base = job.get("run_start_time", job["start_time"])
+            elapsed = format_elapsed(end_time - base)
         else:
             status_start_time = job.get("status_start_time", job["start_time"])
             elapsed = format_elapsed(time.time() - status_start_time)
