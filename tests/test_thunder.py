@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -162,6 +163,23 @@ class DependencyTests(unittest.TestCase):
         )
 
 
+class SlurmWaitTests(unittest.TestCase):
+    def test_cancelled_job_with_zero_exit_code_is_failure(self):
+        def fake_run(command, **_kwargs):
+            if command[0] == "squeue":
+                return SimpleNamespace(stdout="", stderr="", returncode=0)
+            if command[0] == "sacct" and "--format=State" in command:
+                return SimpleNamespace(stdout="CANCELLED by 0\n", stderr="", returncode=0)
+            if command[0] == "sacct" and "--format=ExitCode" in command:
+                return SimpleNamespace(stdout="0:0\n", stderr="", returncode=0)
+            raise AssertionError(f"unexpected command: {command}")
+
+        with mock.patch.object(thunder.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(thunder.time, "sleep"), \
+             mock.patch.object(thunder, "unregister_job_id"):
+            self.assertEqual(thunder.wait_for_job("123", "smoke", "Building"), 1)
+
+
 class BuildFreeTests(unittest.TestCase):
     def test_prepare_slurm_commands_omits_build_and_binary_check(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -195,6 +213,7 @@ class BuildFreeTests(unittest.TestCase):
                 nproc=8,
                 compile_jobs=8,
                 partition=None,
+                exclude="d25g65",
                 project=None,
                 config="gnuReleaseMPI",
             )
@@ -205,6 +224,7 @@ class BuildFreeTests(unittest.TestCase):
             build_job, run_job, _, _, _ = result
             self.assertEqual(build_job, [])
             self.assertIn(f"--chdir={test_directory}", run_job)
+            self.assertIn("--exclude=d25g65", run_job)
             wrapped_run = run_job[run_job.index("--wrap") + 1]
             self.assertNotIn("test -x", wrapped_run)
             self.assertIn("echo aggregate", wrapped_run)

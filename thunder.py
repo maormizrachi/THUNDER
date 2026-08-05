@@ -383,6 +383,13 @@ def slurm_project_args(args: argparse.Namespace) -> List[str]:
     return [f"--project={args.project}"]
 
 
+def slurm_node_args(args: argparse.Namespace) -> List[str]:
+    exclude = getattr(args, "exclude", None)
+    if not exclude:
+        return []
+    return [f"--exclude={exclude}"]
+
+
 def is_mpi_test(info: Dict[str, Any]) -> bool:
     return "mpi" in {tag.lower() for tag in str(info.get("TAGS", "")).split()}
 
@@ -477,6 +484,7 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
                         help="Delete the configured regression artifact directory")
     parser.add_argument("--local", action="store_true", help="Run SLURM tests directly")
     parser.add_argument("--partition", help="Override the SLURM partition")
+    parser.add_argument("--exclude", help="Exclude SLURM nodes (comma-separated names/ranges)")
     parser.add_argument("--project", help="SLURM project/account for submitted jobs")
     parser.add_argument("--sequential", action="store_true", help="Run tests sequentially (alias for --no-concurrent)")
     parser.add_argument("--no-concurrent", action="store_true", help="Run tests sequentially")
@@ -1157,8 +1165,9 @@ def compute_tasks_per_node(memory_per_cpu: str, partition_args: List[str]) -> in
 
 def wait_for_job(job_id: str, test_id: str, status_label: str,
                  log_path: str = "") -> int:
-    """Poll a SLURM job until it finishes. Returns exit code."""
+    """Poll a SLURM job until it finishes. Returns a process-like exit code."""
     shown_running = False
+    terminal_state = ""
     while True:
         time.sleep(3)
         state_result = subprocess.run(
@@ -1168,20 +1177,24 @@ def wait_for_job(job_id: str, test_id: str, status_label: str,
         state = state_result.stdout.strip()
         if not state or state in ("COMPLETED", "FAILED", "CANCELLED", "TIMEOUT",
                                   "NODE_FAIL", "PREEMPTED", "OUT_OF_MEMORY"):
+            terminal_state = state
+            if not state:
+                terminal_state = completed_slurm_state(job_id)
+                if terminal_state in ACTIVE_SLURM_STATES:
+                    continue
             break
         if state == "RUNNING" and not shown_running:
             suffix = f"  \033[2m→ {log_path}\033[0m" if log_path else ""
             print_status(test_id, f"{status_label}...{suffix}")
             shown_running = True
+    accounted_state = completed_slurm_state(job_id) or terminal_state
+    exit_code = completed_slurm_exit_code(job_id)
     unregister_job_id(job_id)
-    exit_result = subprocess.run(
-        ["sacct", "-j", job_id, "--format=ExitCode", "-n", "-P", "--noconvert"],
-        capture_output=True, text=True
-    )
-    exit_line = exit_result.stdout.strip().splitlines()[0] if exit_result.stdout.strip() else "0:0"
-    if completed_slurm_state(job_id) == "TIMEOUT":
+    if accounted_state == "TIMEOUT":
         return 124
-    return int(exit_line.split(":")[0])
+    if accounted_state != "COMPLETED":
+        return exit_code if exit_code != 0 else 1
+    return exit_code
 
 
 def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Path,
@@ -1283,6 +1296,7 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
             partition = metadata_value(info, "SLURM_PARTITION", args.mode)
             if partition:
                 partition_args.append(f"--partition={partition}")
+        partition_args.extend(slurm_node_args(args))
 
         build_stdout = artifact / "build.stdout.log"
         build_stderr = artifact / "build.stderr.log"
@@ -1679,6 +1693,7 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
         partition = metadata_value(info, "SLURM_PARTITION", args.mode)
         if partition:
             partition_args.append(f"--partition={partition}")
+    partition_args.extend(slurm_node_args(args))
 
     build_stdout = artifact / "build.stdout.log"
     build_stderr = artifact / "build.stderr.log"
@@ -1892,8 +1907,8 @@ def completed_slurm_state(job_id: str) -> str:
         ["sacct", "-j", job_id, "--format=State", "-n", "-P", "--allocations"],
         capture_output=True, text=True
     )
-    states = [line.strip().split("|")[0].split("+")[0] for line in result.stdout.splitlines()
-              if line.strip()]
+    states = [line.strip().split("|")[0].split("+")[0].split()[0]
+              for line in result.stdout.splitlines() if line.strip()]
     return states[0] if states else ""
 
 
@@ -2324,7 +2339,7 @@ def execute_concurrent_tests(config: Dict[str, Any], args: argparse.Namespace,
     dispatch_script.chmod(0o755)
 
     # Determine partition
-    partition_args: List[str] = []
+    partition_args: List[str] = slurm_node_args(args)
     if args.partition:
         partition_args.append(f"--partition={args.partition}")
 
