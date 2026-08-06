@@ -270,6 +270,14 @@ def validate_config(config: Dict[str, Any], config_path: Path) -> None:
     discovery = config.get("discovery")
     if not isinstance(discovery, dict) or not discovery.get("test_roots"):
         raise ThunderError(f"{config_path}: discovery.test_roots must be configured")
+    categories = config.get("test_categories")
+    if categories is not None:
+        if not isinstance(categories, list) or not categories:
+            raise ThunderError(f"{config_path}: test_categories must be a non-empty array")
+        if any(not isinstance(category, str) or not category for category in categories):
+            raise ThunderError(f"{config_path}: test_categories entries must be non-empty strings")
+        if len(set(categories)) != len(categories):
+            raise ThunderError(f"{config_path}: test_categories entries must be unique")
     build = config.get("build") or next(iter((config.get("builds") or {}).values()), None)
     if not isinstance(build, dict):
         raise ThunderError(f"{config_path}: build or builds must be configured")
@@ -524,6 +532,10 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
     parser.add_argument("--mode", choices=["serial", "mpi", "all", "serial_then_mpi", "mpi_then_serial"],
                         default=str(defaults.get("mode", "all")),
                         help="Filter tests by TAGS")
+    categories = config.get("test_categories")
+    if categories:
+        parser.add_argument("--category", choices=categories,
+                            help="Filter tests by CATEGORY")
     parser.add_argument("--nproc", type=int, default=os.cpu_count() or 1,
                         help="Build parallelism (local mode)")
     parser.add_argument("--compile-jobs", type=int, default=8,
@@ -699,6 +711,24 @@ def discover_all_tests(contexts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return tests
 
 
+def validate_test_categories(tests: Iterable[Dict[str, Any]],
+                             config: Dict[str, Any]) -> None:
+    categories = config.get("test_categories")
+    if not categories:
+        return
+    allowed = set(categories)
+    expected = ", ".join(str(category) for category in categories)
+    for test in tests:
+        category = test["info"].get("CATEGORY")
+        identity = f"{test['id']} ({test['metadata']})"
+        if not isinstance(category, str) or not category:
+            raise ThunderError(f"{identity}: missing CATEGORY; expected one of: {expected}")
+        if category not in allowed:
+            raise ThunderError(
+                f"{identity}: invalid CATEGORY {category!r}; expected one of: {expected}"
+            )
+
+
 def test_matches_mode(test: Dict[str, Any], mode: str) -> bool:
     if mode == "all":
         return True
@@ -706,9 +736,17 @@ def test_matches_mode(test: Dict[str, Any], mode: str) -> bool:
     return mode in tags
 
 
+def test_matches_category(test: Dict[str, Any], category: Optional[str]) -> bool:
+    return category is None or test["info"].get("CATEGORY") == category
+
+
 def selected_tests(tests: List[Dict[str, Any]], args: argparse.Namespace,
                    config: Dict[str, Any], strict_mode: bool = True) -> List[Dict[str, Any]]:
-    selected = [test for test in tests if test_matches_mode(test, args.mode)]
+    category = getattr(args, "category", None)
+    selected = [
+        test for test in tests
+        if test_matches_mode(test, args.mode) and test_matches_category(test, category)
+    ]
     if args.test:
         wanted = set(args.test)
         aliases = {str(test["info"].get("LEGACY_TEST_ID")) for test in tests
@@ -720,7 +758,9 @@ def selected_tests(tests: List[Dict[str, Any]], args: argparse.Namespace,
         unknown = wanted - {str(test["id"]) for test in selected}
         unknown -= aliases
         if unknown and strict_mode:
-            raise ThunderError("Unknown or mode-filtered test: " + ", ".join(sorted(unknown)))
+            raise ThunderError(
+                "Unknown or mode/category-filtered test: " + ", ".join(sorted(unknown))
+            )
     return expand_test_dependencies(tests, selected, args.mode)
 
 
@@ -1569,7 +1609,10 @@ def list_tests(tests: Iterable[Dict[str, Any]]) -> None:
     for test in tests:
         info = test["info"]
         tags = info.get("TAGS", "")
-        print(f"{test['id']}\t{tags}\t{test['directory']}\t{test['metadata']}")
+        category = info.get("CATEGORY", "")
+        print(
+            f"{test['id']}\t{tags}\t{test['directory']}\t{test['metadata']}\t{category}"
+        )
 
 
 def failure_reason(artifact: Path) -> Tuple[str, str]:
@@ -2576,9 +2619,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"No results directory to clean ({artifact_root})")
         return 0
     tests = discover_all_tests(contexts)
+    validate_test_categories(tests, config)
 
     if args.list_tests:
-        list_tests(tests)
+        category = getattr(args, "category", None)
+        list_tests(test for test in tests if test_matches_category(test, category))
         return 0
     if args.recheck:
         if args.mode in ("serial_then_mpi", "mpi_then_serial"):

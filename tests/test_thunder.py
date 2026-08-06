@@ -100,6 +100,76 @@ class ParsingTests(unittest.TestCase):
             self.assertEqual(values["RUN_ARGS"], ["--small", "10"])
 
 
+class CategoryTests(unittest.TestCase):
+    @staticmethod
+    def config(categories=None):
+        config = {
+            "schema_version": 1,
+            "project_root": ".",
+            "discovery": {"test_roots": ["examples"]},
+            "build": {"mode": "grouped", "configure_command": ["true"]},
+        }
+        if categories is not None:
+            config["test_categories"] = categories
+        return config
+
+    @staticmethod
+    def make_test(test_id, category=None, tags="mpi", dependencies=""):
+        info = {"TEST_ID": test_id, "TAGS": tags, "DEPENDS_ON": dependencies}
+        if category is not None:
+            info["CATEGORY"] = category
+        return {
+            "id": test_id,
+            "info": info,
+            "directory": Path("/tmp") / test_id,
+            "metadata": Path("/tmp") / test_id / "REGRESSION_INFO",
+        }
+
+    def test_configured_categories_must_be_nonempty_and_unique(self):
+        config_path = Path("/tmp/config.json")
+        for categories in ([], ["physics", "physics"], ["physics", ""]):
+            with self.subTest(categories=categories):
+                with self.assertRaises(thunder.ThunderError):
+                    thunder.validate_config(self.config(categories), config_path)
+
+    def test_missing_and_unknown_categories_are_rejected(self):
+        config = self.config(["physics", "code_correctness"])
+        with self.assertRaisesRegex(thunder.ThunderError, "missing CATEGORY"):
+            thunder.validate_test_categories([self.make_test("missing")], config)
+        with self.assertRaisesRegex(thunder.ThunderError, "invalid CATEGORY 'other'"):
+            thunder.validate_test_categories([self.make_test("unknown", "other")], config)
+
+    def test_configs_without_categories_remain_backward_compatible(self):
+        thunder.validate_test_categories([self.make_test("legacy")], self.config())
+
+    def test_category_and_mode_filters_are_intersected(self):
+        tests = [
+            self.make_test("physics_mpi", "physics"),
+            self.make_test("physics_serial", "physics", tags="serial"),
+            self.make_test("code_mpi", "code_correctness"),
+        ]
+        args = SimpleNamespace(mode="mpi", test=None, category="physics")
+        selected = thunder.selected_tests(tests, args, self.config())
+        self.assertEqual([test["id"] for test in selected], ["physics_mpi"])
+
+    def test_cross_category_dependencies_are_included(self):
+        prerequisite = self.make_test("prerequisite", "code_correctness")
+        physics = self.make_test("physics", "physics", dependencies="prerequisite")
+        args = SimpleNamespace(mode="mpi", test=None, category="physics")
+        selected = thunder.selected_tests([prerequisite, physics], args, self.config())
+        self.assertCountEqual(
+            [test["id"] for test in selected], ["prerequisite", "physics"]
+        )
+
+    def test_list_output_appends_category(self):
+        test = self.make_test("physics", "physics")
+        with mock.patch("builtins.print") as print_mock:
+            thunder.list_tests([test])
+        print_mock.assert_called_once_with(
+            "physics\tmpi\t/tmp/physics\t/tmp/physics/REGRESSION_INFO\tphysics"
+        )
+
+
 class RunCommandTests(unittest.TestCase):
     def test_mode_default_and_test_override(self):
         run = {

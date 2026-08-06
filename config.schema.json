@@ -21,6 +21,15 @@
     "artifact_root": {
       "type": "string"
     },
+    "test_categories": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
     "discovery": {
       "type": "object",
       "required": [

@@ -54,6 +54,8 @@ It defines:
 - `checks`: project check-library locations;
 - `subprojects`: optional project-relative `config.json` files to load
   recursively;
+- `test_categories`: optional allowed `CATEGORY` values; when configured,
+  every discovered test must declare exactly one allowed category;
 - `options`: project-specific command-line options and their CMake mappings;
 - `environment`: variables exported to test commands.
 
@@ -63,6 +65,7 @@ For example:
 {
   "schema_version": 1,
   "project_root": "..",
+  "test_categories": ["physics", "code_correctness"],
   "discovery": {
     "metadata": "REGRESSION_INFO",
     "test_roots": [
@@ -127,6 +130,7 @@ sources the file as shell code:
 
 ```bash
 TAGS="serial"
+CATEGORY="physics"
 BUILD_TARGET="smoke"
 RUN_COMMAND="${THUNDER_BIN}"
 TIMEOUT=60
@@ -142,6 +146,7 @@ Useful metadata fields include:
 | Field | Purpose |
 | --- | --- |
 | `TAGS` | `serial`, `mpi`, or project-defined tags |
+| `CATEGORY` | One value from configured `test_categories`; required when that list is present |
 | `TEST_ID` | Optional explicit ID |
 | `BUILD_TARGET` | Target for a grouped build |
 | `BUILD_TEST_NAME` | Source/name for a per-test build |
@@ -206,6 +211,7 @@ The same commands work directly with the package:
 | `--list-tests` | Discover and print tests without building or running |
 | `--test ID` | Select one test; repeat the option to select several |
 | `--mode serial\|mpi\|all\|serial_then_mpi` | Filter tests; `serial_then_mpi` completes the serial phase before submitting MPI tests |
+| `--category NAME` | Filter by `CATEGORY`; available when `test_categories` is configured |
 | `--nproc N` | Build with `N` parallel jobs |
 | `--dry-run` | Print configure, build, and run commands without executing |
 | `--local` | Run SLURM-configured tests directly |
@@ -225,7 +231,8 @@ generated help output.
 1. THUNDER reads `config.json`.
 2. It recursively discovers every configured directory containing
    `REGRESSION_INFO`.
-3. It filters the discovered tests by `--mode` and `--test`.
+3. It validates configured categories, then filters the discovered tests by
+   `--mode`, `--category`, and `--test`.
 4. For SLURM tests, it submits build and run jobs and executes from the test
    directory.
 5. It collects generated outputs into the result artifact.
