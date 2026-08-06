@@ -164,6 +164,24 @@ class DependencyTests(unittest.TestCase):
 
 
 class SlurmWaitTests(unittest.TestCase):
+    def test_fast_build_and_run_advance_from_queued_to_checking(self):
+        def fake_run(command, **_kwargs):
+            if command[0] == "squeue":
+                return SimpleNamespace(stdout="", stderr="", returncode=0)
+            if command[0] == "sacct" and "--format=State" in command:
+                return SimpleNamespace(stdout="COMPLETED\n", stderr="", returncode=0)
+            raise AssertionError(f"unexpected command: {command}")
+
+        job = {
+            "status": thunder.STATUS_QUEUED,
+            "build_job_id": "100_0",
+            "run_job_id": "101",
+        }
+        with mock.patch.object(thunder.subprocess, "run", side_effect=fake_run):
+            thunder.poll_job_states([job])
+
+        self.assertEqual(job["status"], thunder.STATUS_CHECKING)
+
     def test_cancelled_job_with_zero_exit_code_is_failure(self):
         def fake_run(command, **_kwargs):
             if command[0] == "squeue":
@@ -178,6 +196,32 @@ class SlurmWaitTests(unittest.TestCase):
              mock.patch.object(thunder.time, "sleep"), \
              mock.patch.object(thunder, "unregister_job_id"):
             self.assertEqual(thunder.wait_for_job("123", "smoke", "Building"), 1)
+
+
+class SlurmTimeLimitTests(unittest.TestCase):
+    def test_metadata_time_limit_overrides_generic_mpi_default(self):
+        info = {"TAGS": "mpi", "SLURM_TIME_LIMIT": "02:00:00"}
+        self.assertEqual(
+            thunder.test_timeout_seconds(info, "sedov_3d_mpi", "mpi"),
+            2 * 60 * 60,
+        )
+
+    def test_mode_specific_day_time_limit_is_supported(self):
+        info = {"TAGS": "mpi", "SLURM_TIME_LIMIT_MPI": "1-02:03:04"}
+        self.assertEqual(
+            thunder.test_timeout_seconds(info, "long_case", "mpi"),
+            93784,
+        )
+
+    def test_timeout_seconds_remains_the_explicit_override(self):
+        info = {
+            "TAGS": "mpi",
+            "TIMEOUT": "60",
+            "SLURM_TIME_LIMIT": "02:00:00",
+        }
+        self.assertEqual(
+            thunder.test_timeout_seconds(info, "short_case", "mpi"), 60
+        )
 
 
 class BuildFreeTests(unittest.TestCase):
@@ -228,6 +272,47 @@ class BuildFreeTests(unittest.TestCase):
             wrapped_run = run_job[run_job.index("--wrap") + 1]
             self.assertNotIn("test -x", wrapped_run)
             self.assertIn("echo aggregate", wrapped_run)
+
+
+class IsolatedBuildDirectoryTests(unittest.TestCase):
+    def test_grouped_slurm_builds_are_isolated_by_profile_and_test(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            test = {
+                "id": "nested/smoke",
+                "directory": root / "smoke",
+                "relative": "nested/smoke",
+                "metadata": root / "smoke" / "REGRESSION_INFO",
+                "info": {"BUILD_TARGET": "smoke"},
+            }
+            build = {
+                "mode": "grouped",
+                "build_dir": "build",
+                "binary": "{build_dir}/rich_{config}",
+                "configure_command": ["cmake", "-B", "{build_dir}"],
+                "build_command": ["cmake", "--build", "{build_dir}"],
+            }
+
+            def plan(profile):
+                args = SimpleNamespace(
+                    config=profile, mode="mpi", nproc=8, compile_jobs=4
+                )
+                return thunder.build_plan({}, args, root, test, build, True)
+
+            gnu_configure, _, gnu_binary = plan("gnuReleaseMPI")
+            intel_configure, _, intel_binary = plan("intelReleaseMPI")
+
+            self.assertIn(
+                str(root / "build" / "thunder_jobs" / "gnuReleaseMPI" /
+                    "nested__smoke"),
+                gnu_configure,
+            )
+            self.assertIn(
+                str(root / "build" / "thunder_jobs" / "intelReleaseMPI" /
+                    "nested__smoke"),
+                intel_configure,
+            )
+            self.assertNotEqual(gnu_binary, intel_binary)
 
 
 class RunDirectoryTests(unittest.TestCase):
