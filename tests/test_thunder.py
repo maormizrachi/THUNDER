@@ -101,16 +101,108 @@ class ParsingTests(unittest.TestCase):
 
 
 class SlurmMemoryTests(unittest.TestCase):
-    def test_compute_tasks_per_node_returns_heterogeneous_memory_range(self):
-        sinfo_result = SimpleNamespace(
+    def test_compute_tasks_per_node_uses_eligible_scontrol_nodes(self):
+        partition_result = SimpleNamespace(
             returncode=0,
-            stdout="1\n63645\n63645\n",
+            stdout="PartitionName=socket Default=NO Nodes=d26g[1-2]\n",
             stderr="",
         )
-        with mock.patch.object(thunder.subprocess, "run", return_value=sinfo_result):
-            result = thunder.compute_tasks_per_node("20G", ["--partition=socket"])
+        node_result = SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "NodeName=d26g1 RealMemory=1 State=IDLE Partitions=socket\n"
+                "NodeName=d26g2 RealMemory=63645 State=IDLE Partitions=socket\n"
+            ),
+            stderr="",
+        )
+        with mock.patch.object(
+            thunder.subprocess, "run", side_effect=[partition_result, node_result]
+        ) as run_mock:
+            result = thunder.compute_tasks_per_node("20G", "socket")
 
-        self.assertEqual(result, (0, 1, 63645))
+        self.assertEqual(result, (3, 1, 63645))
+        self.assertEqual(
+            run_mock.call_args_list,
+            [
+                mock.call(
+                    ["scontrol", "show", "partition", "socket", "--oneliner"],
+                    capture_output=True,
+                    text=True,
+                ),
+                mock.call(
+                    ["scontrol", "show", "node", "d26g[1-2]", "--oneliner"],
+                    capture_output=True,
+                    text=True,
+                ),
+            ],
+        )
+
+    def test_compute_tasks_per_node_uses_default_partition(self):
+        partition_result = SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "PartitionName=core Default=YES Nodes=d26g[1-2]\n"
+                "PartitionName=socket Default=NO Nodes=d26g[1-2]\n"
+            ),
+            stderr="",
+        )
+        node_result = SimpleNamespace(
+            returncode=0,
+            stdout="NodeName=d26g1 RealMemory=63645 State=IDLE Partitions=core,socket\n",
+            stderr="",
+        )
+        with mock.patch.object(
+            thunder.subprocess, "run", side_effect=[partition_result, node_result]
+        ):
+            result = thunder.compute_tasks_per_node("10G", None)
+
+        self.assertEqual(result, (6, 63645, 63645))
+
+    def test_compute_tasks_per_node_honors_excluded_nodes(self):
+        partition_result = SimpleNamespace(
+            returncode=0,
+            stdout="PartitionName=socket Default=NO Nodes=d26g[1-2]\n",
+            stderr="",
+        )
+        node_result = SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "NodeName=d26g1 RealMemory=32768 State=IDLE Partitions=socket\n"
+                "NodeName=d26g2 RealMemory=63645 State=IDLE Partitions=socket\n"
+            ),
+            stderr="",
+        )
+        excluded_result = SimpleNamespace(
+            returncode=0,
+            stdout="NodeName=d26g1 RealMemory=32768 State=IDLE Partitions=socket\n",
+            stderr="",
+        )
+        with mock.patch.object(
+            thunder.subprocess,
+            "run",
+            side_effect=[partition_result, node_result, excluded_result],
+        ):
+            result = thunder.compute_tasks_per_node("20G", "socket", "d26g1")
+
+        self.assertEqual(result, (3, 63645, 63645))
+
+    def test_compute_tasks_per_node_returns_zero_when_no_node_is_eligible(self):
+        partition_result = SimpleNamespace(
+            returncode=0,
+            stdout="PartitionName=socket Default=NO Nodes=d26g1\n",
+            stderr="",
+        )
+        node_result = SimpleNamespace(
+            returncode=0,
+            stdout="NodeName=d26g1 RealMemory=1024 State=IDLE Partitions=socket\n",
+            stderr="",
+        )
+        with mock.patch.object(
+            thunder.subprocess, "run", side_effect=[partition_result, node_result]
+        ):
+            result = thunder.compute_tasks_per_node("20G", "socket")
+
+        self.assertEqual(result, (0, 1024, 1024))
 
     def test_node_memory_range_uses_one_value_when_uniform(self):
         self.assertEqual(thunder.format_node_memory_range(63645, 63645), "63645 MiB")

@@ -1406,29 +1406,98 @@ def parse_slurm_memory_mb(value: str) -> int:
         return 0
 
 
+def _scontrol_field(record: str, field: str) -> str:
+    """Return one whitespace-delimited field from an scontrol record."""
+    match = re.search(rf"(?:^|\s){re.escape(field)}=(\S+)", record)
+    return match.group(1) if match else ""
+
+
+def _scontrol_show(object_type: str, name: Optional[str] = None) -> List[str]:
+    """Return one-line scontrol records for a SLURM object."""
+    command = ["scontrol", "show", object_type]
+    if name:
+        command.append(name)
+    command.append("--oneliner")
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        target = f" {name}" if name else ""
+        raise ThunderError(
+            f"Unable to query SLURM {object_type}{target} with scontrol: "
+            f"{result.stderr.strip()}"
+        )
+    return [line for line in result.stdout.splitlines() if line.strip()]
+
+
+def _partition_node_expressions(partition: Optional[str]) -> List[str]:
+    """Return the configured node expressions for selected SLURM partitions."""
+    if partition:
+        partition_records = []
+        for partition_name in partition.split(","):
+            partition_name = partition_name.strip()
+            if partition_name:
+                partition_records.extend(_scontrol_show("partition", partition_name))
+    else:
+        partition_records = [
+            record
+            for record in _scontrol_show("partition")
+            if _scontrol_field(record, "Default").upper() == "YES"
+        ]
+
+    node_expressions = [
+        _scontrol_field(record, "Nodes")
+        for record in partition_records
+        if _scontrol_field(record, "Nodes") not in {"", "(null)"}
+    ]
+    if not node_expressions:
+        selected = partition or "the default partition"
+        raise ThunderError(f"scontrol returned no nodes for {selected}")
+    return node_expressions
+
+
+def _slurm_node_memories_mb(
+    partition: Optional[str], excluded_nodes: Optional[str]
+) -> List[int]:
+    """Return configured RealMemory values for the selected SLURM nodes."""
+    node_records: List[str] = []
+    for node_expression in _partition_node_expressions(partition):
+        node_records.extend(_scontrol_show("node", node_expression))
+
+    excluded_names = set()
+    if excluded_nodes:
+        excluded_names = {
+            _scontrol_field(record, "NodeName")
+            for record in _scontrol_show("node", excluded_nodes)
+        }
+
+    node_memories: Dict[str, int] = {}
+    for record in node_records:
+        node_name = _scontrol_field(record, "NodeName")
+        memory_mb = parse_slurm_memory_mb(_scontrol_field(record, "RealMemory"))
+        if node_name and node_name not in excluded_names and memory_mb > 0:
+            node_memories[node_name] = memory_mb
+    return list(node_memories.values())
+
+
 def compute_tasks_per_node(
-    memory_per_cpu: str, partition_args: List[str]
+    memory_per_cpu: str,
+    partition: Optional[str],
+    excluded_nodes: Optional[str] = None,
 ) -> Tuple[int, int, int]:
-    """Return safe tasks per node and the reported node-memory range in MiB."""
+    """Return safe tasks per eligible node and configured memory range in MiB."""
     required_mb = parse_slurm_memory_mb(memory_per_cpu)
     if required_mb <= 0:
         raise ThunderError(f"Invalid memory per CPU value: {memory_per_cpu}")
-    result = subprocess.run(
-        ["sinfo", *partition_args, "-h", "-o", "%m"],
-        capture_output=True, text=True,
-    )
-    if result.returncode != 0:
-        raise ThunderError(f"Unable to query SLURM node memory with sinfo: {result.stderr.strip()}")
-    node_memories = [
-        parse_slurm_memory_mb(line)
-        for line in result.stdout.splitlines()
-        if parse_slurm_memory_mb(line) > 0
-    ]
+    node_memories = _slurm_node_memories_mb(partition, excluded_nodes)
     if not node_memories:
-        raise ThunderError("sinfo returned no usable node memory for the selected partition")
+        raise ThunderError("scontrol returned no usable node memory for the selected partition")
     minimum_mb = min(node_memories)
     maximum_mb = max(node_memories)
-    return minimum_mb // required_mb, minimum_mb, maximum_mb
+    eligible_memories = [memory_mb for memory_mb in node_memories if memory_mb >= required_mb]
+    tasks_per_node = (
+        min(memory_mb // required_mb for memory_mb in eligible_memories)
+        if eligible_memories else 0
+    )
+    return tasks_per_node, minimum_mb, maximum_mb
 
 
 def format_node_memory_range(minimum_mb: int, maximum_mb: int) -> str:
@@ -2063,7 +2132,11 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
             memory_tasks_per_node,
             minimum_node_memory_mb,
             maximum_node_memory_mb,
-        ) = compute_tasks_per_node(str(memory_per_cpu), partition_args)
+        ) = compute_tasks_per_node(
+            str(memory_per_cpu),
+            str(selected_partition) if selected_partition else None,
+            getattr(args, "exclude", None),
+        )
         if memory_tasks_per_node <= 0:
             available_memory = format_node_memory_range(
                 minimum_node_memory_mb, maximum_node_memory_mb
