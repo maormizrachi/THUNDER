@@ -195,6 +195,8 @@ Run the project wrapper from the project root:
 ./regression_tests/run_all.sh --mode serial
 ./regression_tests/run_all.sh --with-mpi
 ./regression_tests/run_all.sh --test smoke
+./regression_tests/run_all.sh --rerun-failed
+./regression_tests/run_all.sh --rerun-failed 20260809_104554
 ```
 
 The same commands work directly with the package:
@@ -209,7 +211,7 @@ The same commands work directly with the package:
 | Option | Effect |
 | --- | --- |
 | `--list-tests` | Discover and print tests without building or running |
-| `--test ID` | Select one test; repeat the option to select several |
+| `--test ID` | Select one test; repeatable. Without `--mode`, serial and MPI tests are both eligible |
 | `--mode serial\|mpi\|all\|serial_then_mpi` | Filter tests; `serial_then_mpi` completes the serial phase before submitting MPI tests |
 | `--category NAME` | Filter by `CATEGORY`; available when `test_categories` is configured |
 | `--nproc N` | Build with `N` parallel jobs |
@@ -220,11 +222,20 @@ The same commands work directly with the package:
 | `--keep-artifacts` | Keep successful run artifacts |
 | `--artifact-dir PATH` | Override the artifact root |
 | `--recheck` | Run checks against the latest saved artifact |
+| `--rerun-failed [CAMPAIGN]` | Rerun non-passing or incomplete tests from the latest campaign, or from a timestamp/path |
 | `--clean-results` | Remove the configured artifact directory |
 
 Project options, such as `--with-mpi`, `--no-ibv`, `--build-type`, or a
 project compiler profile, are declared in `config.json` and appear in the
 generated help output.
+
+`--rerun-failed` intersects the previous campaign with the current `--mode`,
+`--category`, and `--test` filters. Tests with `Check result: PASS` are skipped;
+build failures, runtime failures, check failures, and planned tests with no
+completed artifact are rerun. A passed prerequisite is still included when a
+failed test declares it in `DEPENDS_ON`. New campaigns record their full plan
+before execution so an interrupted batch remains resumable. Older campaigns
+without a plan can rerun the non-passing artifacts they contain.
 
 ### What happens during a run
 

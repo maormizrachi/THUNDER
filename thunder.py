@@ -26,6 +26,7 @@ _active_job_ids: Set[str] = set()
 _nohup_mode: bool = False
 _module_output_cache: Optional[str] = None
 RUN_INFO_FILENAME = "run_info.txt"
+CAMPAIGN_PLAN_FILENAME = "campaign.json"
 
 
 def _cancel_all_jobs(signum: Optional[int] = None, frame: Any = None) -> None:
@@ -546,6 +547,11 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
     parser.add_argument("--verbose", action="store_true", help="Print commands and subprocess output")
     parser.add_argument("--dry-run", action="store_true", help="Print resolved work without executing")
     parser.add_argument("--recheck", action="store_true", help="Run checks against the latest artifact")
+    parser.add_argument(
+        "--rerun-failed", nargs="?", const="latest", metavar="CAMPAIGN",
+        help=("Rerun non-passing tests from the latest campaign, or from an "
+              "optional campaign timestamp/path"),
+    )
     parser.add_argument("--clean-results", action="store_true",
                         help="Delete the configured regression artifact directory")
     parser.add_argument("--local", action="store_true", help="Run SLURM tests directly")
@@ -560,6 +566,18 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
                         help="Do not cancel SLURM jobs on interrupt (non-interactive)")
     add_config_options(parser, config)
     return parser
+
+
+def infer_mode_for_explicit_tests(args: argparse.Namespace,
+                                  argv: Optional[Sequence[str]]) -> None:
+    """Allow --test to select either serial or MPI unless --mode was explicit."""
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    mode_was_explicit = any(
+        argument == "--mode" or argument.startswith("--mode=")
+        for argument in arguments
+    )
+    if args.test and not mode_was_explicit:
+        args.mode = "all"
 
 
 def resolve_project_root(config: Dict[str, Any], config_path: Path) -> Path:
@@ -1159,6 +1177,146 @@ def latest_artifact(artifact_root: Path, test_id: str) -> Optional[Path]:
     return candidates[0] if candidates else None
 
 
+def write_campaign_plan(run_root: Path,
+                        phase_tests: Sequence[Tuple[str, Dict[str, Any]]]) -> None:
+    """Record the complete intended campaign before submitting any work."""
+    run_root.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 1,
+        "created_at": real_datetime(),
+        "tests": [
+            {"id": str(test["id"]), "mode": str(mode)}
+            for mode, test in phase_tests
+        ],
+    }
+    destination = run_root / CAMPAIGN_PLAN_FILENAME
+    temporary = run_root / f".{CAMPAIGN_PLAN_FILENAME}.tmp"
+    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(destination)
+
+
+def load_campaign_results(campaign: Path) -> Dict[Tuple[str, str], bool]:
+    """Return pass states keyed by (mode, test id); planned missing tests fail."""
+    results: Dict[Tuple[str, str], bool] = {}
+    plan = campaign / CAMPAIGN_PLAN_FILENAME
+    if plan.is_file():
+        try:
+            payload = json.loads(plan.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise ThunderError(f"Cannot read campaign plan {plan}: {error}") from error
+        if (not isinstance(payload, dict)
+                or payload.get("schema_version") != 1
+                or not isinstance(payload.get("tests"), list)):
+            raise ThunderError(f"Invalid campaign plan: {plan}")
+        for entry in payload["tests"]:
+            if not isinstance(entry, dict) or not entry.get("id") or not entry.get("mode"):
+                raise ThunderError(f"Invalid test entry in campaign plan: {plan}")
+            results[(str(entry["mode"]), str(entry["id"]))] = False
+
+    artifact_results: Dict[Tuple[str, str], bool] = {}
+    for info_path in sorted(campaign.rglob(RUN_INFO_FILENAME)):
+        relative = info_path.relative_to(campaign)
+        if len(relative.parts) not in (2, 3):
+            continue
+        artifact = info_path.parent
+        test_id = info_field(artifact, "Test name") or artifact.name
+        mode = info_field(artifact, "Mode")
+        if not mode and len(relative.parts) == 3 and relative.parts[0] in ("serial", "mpi"):
+            mode = relative.parts[0]
+        check_result = info_field(artifact, "Check result")
+        passed = check_result == "PASS"
+        if not check_result:
+            passed = info_field(artifact, "Result") == "PASS"
+        key = (mode, test_id)
+        artifact_results[key] = artifact_results.get(key, True) and passed
+    results.update(artifact_results)
+    return results
+
+
+def latest_campaign(artifact_root: Path) -> Optional[Path]:
+    """Find the newest campaign containing a plan or test artifacts."""
+    if not artifact_root.is_dir():
+        return None
+    for candidate in sorted(
+        (path for path in artifact_root.iterdir() if path.is_dir()), reverse=True
+    ):
+        if (candidate / CAMPAIGN_PLAN_FILENAME).is_file():
+            return candidate
+        if any(candidate.rglob(RUN_INFO_FILENAME)):
+            return candidate
+    return None
+
+
+def resolve_rerun_campaign(artifact_root: Path, project_root: Path,
+                           requested: str) -> Path:
+    """Resolve 'latest', a campaign name, or a campaign path."""
+    if requested == "latest":
+        campaign = latest_campaign(artifact_root)
+        if campaign is None:
+            raise ThunderError(f"No previous campaign found under {artifact_root}")
+    else:
+        supplied = Path(requested).expanduser()
+        if supplied.is_absolute():
+            campaign = supplied
+        else:
+            named_campaign = artifact_root / supplied
+            campaign = named_campaign if named_campaign.is_dir() else project_root / supplied
+        campaign = campaign.resolve()
+        if not campaign.is_dir():
+            raise ThunderError(f"Rerun campaign does not exist: {campaign}")
+    if not load_campaign_results(campaign):
+        raise ThunderError(f"Campaign contains no recorded tests: {campaign}")
+    return campaign
+
+
+def filter_rerun_failed_tests(
+    all_tests: List[Dict[str, Any]],
+    selected: List[Dict[str, Any]],
+    mode: str,
+    campaign_results: Dict[Tuple[str, str], bool],
+) -> Tuple[List[Dict[str, Any]], Set[str], Set[str], Set[str]]:
+    """Keep recorded non-passing tests, then restore their required dependencies."""
+    observed: Set[str] = set()
+    passed: Set[str] = set()
+    failed: Set[str] = set()
+    failed_tests: List[Dict[str, Any]] = []
+    for test in selected:
+        test_id = str(test["id"])
+        identifiers = [test_id]
+        legacy_id = test["info"].get("LEGACY_TEST_ID")
+        if legacy_id:
+            identifiers.append(str(legacy_id))
+        result: Optional[bool] = None
+        for identifier in identifiers:
+            if (mode, identifier) in campaign_results:
+                result = campaign_results[(mode, identifier)]
+                break
+            if ("", identifier) in campaign_results:
+                result = campaign_results[("", identifier)]
+                break
+        if result is None:
+            continue
+        observed.add(test_id)
+        if result:
+            passed.add(test_id)
+        else:
+            failed.add(test_id)
+            failed_tests.append(test)
+    rerun = expand_test_dependencies(all_tests, failed_tests, mode)
+    return rerun, observed, passed, failed
+
+
+def new_run_root(artifact_root: Path) -> Path:
+    """Choose a timestamped campaign directory without overwriting a prior run."""
+    base = artifact_root / time.strftime("%Y%m%d_%H%M%S")
+    candidate = base
+    suffix = 1
+    while candidate.exists():
+        candidate = artifact_root / f"{base.name}_{suffix}"
+        suffix += 1
+    return candidate
+
+
 def test_input_directory(project_root: Path, test: Dict[str, Any]) -> Path:
     configured = test["info"].get("RUN_DIR_REL")
     if configured:
@@ -1248,8 +1406,10 @@ def parse_slurm_memory_mb(value: str) -> int:
         return 0
 
 
-def compute_tasks_per_node(memory_per_cpu: str, partition_args: List[str]) -> int:
-    """Determine safe tasks per node from the smallest available node."""
+def compute_tasks_per_node(
+    memory_per_cpu: str, partition_args: List[str]
+) -> Tuple[int, int, int]:
+    """Return safe tasks per node and the reported node-memory range in MiB."""
     required_mb = parse_slurm_memory_mb(memory_per_cpu)
     if required_mb <= 0:
         raise ThunderError(f"Invalid memory per CPU value: {memory_per_cpu}")
@@ -1266,7 +1426,16 @@ def compute_tasks_per_node(memory_per_cpu: str, partition_args: List[str]) -> in
     ]
     if not node_memories:
         raise ThunderError("sinfo returned no usable node memory for the selected partition")
-    return min(node_memories) // required_mb
+    minimum_mb = min(node_memories)
+    maximum_mb = max(node_memories)
+    return minimum_mb // required_mb, minimum_mb, maximum_mb
+
+
+def format_node_memory_range(minimum_mb: int, maximum_mb: int) -> str:
+    """Format one node-memory value or a heterogeneous range."""
+    if minimum_mb == maximum_mb:
+        return f"{minimum_mb} MiB"
+    return f"{minimum_mb}-{maximum_mb} MiB"
 
 
 def wait_for_job(job_id: str, test_id: str, status_label: str,
@@ -1799,12 +1968,11 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
 
     sanitized_id = str(test["id"]).replace("/", "_")
     partition_args: List[str] = []
-    if args.partition:
-        partition_args.append(f"--partition={args.partition}")
-    else:
-        partition = metadata_value(info, "SLURM_PARTITION", args.mode)
-        if partition:
-            partition_args.append(f"--partition={partition}")
+    selected_partition = (
+        args.partition or metadata_value(info, "SLURM_PARTITION", args.mode)
+    )
+    if selected_partition:
+        partition_args.append(f"--partition={selected_partition}")
     partition_args.extend(slurm_node_args(args))
 
     build_stdout = artifact / "build.stdout.log"
@@ -1891,10 +2059,19 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
     node_count = metadata_value(info, "SLURM_NODES", args.mode)
     memory_tasks_per_node = 0
     if memory_per_cpu and task_count:
-        memory_tasks_per_node = compute_tasks_per_node(str(memory_per_cpu), partition_args)
+        (
+            memory_tasks_per_node,
+            minimum_node_memory_mb,
+            maximum_node_memory_mb,
+        ) = compute_tasks_per_node(str(memory_per_cpu), partition_args)
         if memory_tasks_per_node <= 0:
+            available_memory = format_node_memory_range(
+                minimum_node_memory_mb, maximum_node_memory_mb
+            )
             raise ThunderError(
-                f"{test['id']}: {memory_per_cpu} per CPU exceeds available SLURM node memory"
+                f"{test['id']}: {memory_per_cpu} per CPU exceeds available SLURM node memory "
+                f"(partition {selected_partition or 'default'}; selected nodes report "
+                f"{available_memory} per node)"
             )
     run_job_cmd = [
         "sbatch",
@@ -1966,11 +2143,7 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
     test["_run_info"] = str(run_info)
     test["_run_cores"] = int(task_count) if task_count else 1
     test["_run_nodes"] = int(node_count) if node_count else 0
-    test["_partition"] = (
-        args.partition
-        or metadata_value(info, "SLURM_PARTITION", args.mode, None)
-        or "default"
-    )
+    test["_partition"] = selected_partition or "default"
     test["_timeout_seconds"] = timeout_value
     return build_job_cmd, run_job_cmd, binary, build_stderr, stdout_path
 
@@ -2583,6 +2756,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser(parser_config, config_path)
     args = parser.parse_args(argv)
 
+    if args.rerun_failed and args.recheck:
+        raise ThunderError("--rerun-failed cannot be combined with --recheck")
+    if args.rerun_failed and args.clean_results:
+        raise ThunderError("--rerun-failed cannot be combined with --clean-results")
+    if args.rerun_failed and args.list_tests:
+        raise ThunderError("--rerun-failed cannot be combined with --list-tests")
+
     global _nohup_mode
     _nohup_mode = args.nohup
     if not _nohup_mode:
@@ -2594,6 +2774,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if mode_when_true and as_bool(getattr(args, option_dest(option), False)):
             if args.mode == str(config.get("defaults", {}).get("mode", "all")):
                 args.mode = str(mode_when_true)
+    infer_mode_for_explicit_tests(args, argv)
     mode_profiles = config.get("mode_profiles", {})
     arg_placeholders = {k: str(v) for k, v in vars(args).items()
                         if v is not None and not isinstance(v, (list, dict))}
@@ -2607,10 +2788,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not hasattr(args, profile_dest) or getattr(args, profile_dest) is None:
             setattr(args, profile_dest, resolve_profile(profile_mode))
     project_root = resolve_project_root(config, config_path)
+    artifact_root = Path(args.artifact_dir or config.get("artifact_root", "regression_results"))
+    if not artifact_root.is_absolute():
+        artifact_root = project_root / artifact_root
     if args.clean_results:
-        artifact_root = Path(args.artifact_dir or config.get("artifact_root", "regression_results"))
-        if not artifact_root.is_absolute():
-            artifact_root = project_root / artifact_root
         if artifact_root.exists():
             import shutil
             shutil.rmtree(artifact_root)
@@ -2631,9 +2812,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         selected = selected_tests(tests, args, config)
         if not selected:
             raise ThunderError("No tests selected")
-        artifact_root = Path(args.artifact_dir or config.get("artifact_root", "regression_results"))
-        if not artifact_root.is_absolute():
-            artifact_root = project_root / artifact_root
         success = True
         for test in selected:
             artifact = latest_artifact(artifact_root, str(test["id"]))
@@ -2651,10 +2829,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             success = success and passed
         return 0 if success else 1
 
-    artifact_root = Path(args.artifact_dir or config.get("artifact_root", "regression_results"))
-    if not artifact_root.is_absolute():
-        artifact_root = project_root / artifact_root
-    run_root = artifact_root / time.strftime("%Y%m%d_%H%M%S")
+    rerun_campaign: Optional[Path] = None
+    rerun_results: Dict[Tuple[str, str], bool] = {}
+    if args.rerun_failed:
+        rerun_campaign = resolve_rerun_campaign(
+            artifact_root, project_root, str(args.rerun_failed)
+        )
+        rerun_results = load_campaign_results(rerun_campaign)
+        print(f"\n  THUNDER: Selecting non-passing tests from {rerun_campaign}\n")
+
+    rerun_observed: Set[Tuple[str, str]] = set()
+    rerun_passed: Set[Tuple[str, str]] = set()
+    rerun_failed: Set[Tuple[str, str]] = set()
+    rerun_dependencies: Set[Tuple[str, str]] = set()
+
+    def apply_rerun_filter(selected: List[Dict[str, Any]],
+                           phase: str) -> List[Dict[str, Any]]:
+        if rerun_campaign is None:
+            return selected
+        filtered, observed, passed, failed = filter_rerun_failed_tests(
+            tests, selected, phase, rerun_results
+        )
+        rerun_observed.update((phase, test_id) for test_id in observed)
+        rerun_passed.update((phase, test_id) for test_id in passed)
+        rerun_failed.update((phase, test_id) for test_id in failed)
+        rerun_dependencies.update(
+            (phase, str(test["id"])) for test in filtered
+            if str(test["id"]) not in failed
+        )
+        return filtered
+
+    run_root = new_run_root(artifact_root)
     phase_results: List[Tuple[str, bool]] = []
     if args.mode == "serial_then_mpi":
         phases = ["serial", "mpi"]
@@ -2665,17 +2870,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         phases = [args.mode]
     use_sequential = args.no_concurrent or args.sequential or args.local or args.dry_run
+    phase_selections: List[Tuple[str, List[Dict[str, Any]]]] = []
+    for phase in phases:
+        args.mode = phase
+        for profile_dest in ("profile", "config"):
+            if hasattr(args, profile_dest):
+                setattr(args, profile_dest, resolve_profile(phase))
+        selected = selected_tests(
+            tests, args, config, strict_mode=len(phases) == 1
+        )
+        phase_selections.append((phase, apply_rerun_filter(selected, phase)))
+
+    if rerun_campaign is not None:
+        dependency_count = len(rerun_dependencies)
+        dependency_text = (
+            f"; added {dependency_count} required "
+            f"dependenc{'y' if dependency_count == 1 else 'ies'}"
+            if dependency_count else ""
+        )
+        print(
+            f"  THUNDER: Selected {len(rerun_failed)} non-passing tests; "
+            f"skipped {len(rerun_passed)} passing tests{dependency_text}.\n"
+        )
 
     if not use_sequential and len(phases) > 1:
         # Concurrent multi-phase: collect all tests and run in a single dashboard
         all_selected: List[Dict[str, Any]] = []
         seen_ids: set = set()
-        for phase in phases:
-            args.mode = phase
-            for profile_dest in ("profile", "config"):
-                if hasattr(args, profile_dest):
-                    setattr(args, profile_dest, resolve_profile(phase))
-            phase_tests = selected_tests(tests, args, config, strict_mode=False)
+        for phase, phase_tests in phase_selections:
             for test in phase_tests:
                 tid = str(test["id"])
                 if tid in seen_ids:
@@ -2685,6 +2907,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 test["_phase_profile"] = resolve_profile(phase)
                 all_selected.append(test)
         if all_selected:
+            if not args.dry_run:
+                write_campaign_plan(
+                    run_root,
+                    [(str(test["_phase"]), test) for test in all_selected],
+                )
             total_serial = sum(1 for t in all_selected if t["_phase"] == "serial")
             total_mpi = sum(1 for t in all_selected if t["_phase"] == "mpi")
             print(f"\n  THUNDER: Running {len(all_selected)} tests "
@@ -2699,14 +2926,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 for name, passed in results
             )
     else:
-        for phase in phases:
+        campaign_plan = [
+            (phase, test)
+            for phase, selected in phase_selections
+            for test in selected
+        ]
+        if campaign_plan and not args.dry_run:
+            write_campaign_plan(run_root, campaign_plan)
+        for phase, selected in phase_selections:
             args.mode = phase
             for profile_dest in ("profile", "config"):
                 if hasattr(args, profile_dest):
                     setattr(args, profile_dest, resolve_profile(phase))
-            selected = selected_tests(
-                tests, args, config, strict_mode=len(phases) == 1
-            )
             if not selected:
                 continue
             if len(phases) > 1:
@@ -2731,6 +2962,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         max_concurrent=args.concurrent
                     )
                 )
+    if not phase_results and rerun_campaign is not None:
+        if not rerun_observed:
+            raise ThunderError(
+                f"Campaign {rerun_campaign} has no tests matching the current filters"
+            )
+        if not rerun_failed:
+            print(f"  THUNDER: All {len(rerun_observed)} matching tests already passed; "
+                  "nothing to rerun.")
+            return 0
     if not phase_results:
         raise ThunderError("No tests selected")
     run_root.mkdir(parents=True, exist_ok=True)

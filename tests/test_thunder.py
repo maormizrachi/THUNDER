@@ -100,6 +100,25 @@ class ParsingTests(unittest.TestCase):
             self.assertEqual(values["RUN_ARGS"], ["--small", "10"])
 
 
+class SlurmMemoryTests(unittest.TestCase):
+    def test_compute_tasks_per_node_returns_heterogeneous_memory_range(self):
+        sinfo_result = SimpleNamespace(
+            returncode=0,
+            stdout="1\n63645\n63645\n",
+            stderr="",
+        )
+        with mock.patch.object(thunder.subprocess, "run", return_value=sinfo_result):
+            result = thunder.compute_tasks_per_node("20G", ["--partition=socket"])
+
+        self.assertEqual(result, (0, 1, 63645))
+
+    def test_node_memory_range_uses_one_value_when_uniform(self):
+        self.assertEqual(thunder.format_node_memory_range(63645, 63645), "63645 MiB")
+
+    def test_node_memory_range_uses_minimum_and_maximum_when_mixed(self):
+        self.assertEqual(thunder.format_node_memory_range(1, 63645), "1-63645 MiB")
+
+
 class CategoryTests(unittest.TestCase):
     @staticmethod
     def config(categories=None):
@@ -170,6 +189,28 @@ class CategoryTests(unittest.TestCase):
         )
 
 
+class TestModeInferenceTests(unittest.TestCase):
+    def test_explicit_test_without_mode_searches_all_modes(self):
+        args = SimpleNamespace(mode="serial", test=["mpi_test"])
+        thunder.infer_mode_for_explicit_tests(args, ["--test", "mpi_test"])
+        self.assertEqual(args.mode, "all")
+
+    def test_explicit_mode_still_constrains_test_selection(self):
+        for command_line in (
+            ["--mode", "serial", "--test", "mpi_test"],
+            ["--mode=serial", "--test", "mpi_test"],
+        ):
+            with self.subTest(command_line=command_line):
+                args = SimpleNamespace(mode="serial", test=["mpi_test"])
+                thunder.infer_mode_for_explicit_tests(args, command_line)
+                self.assertEqual(args.mode, "serial")
+
+    def test_default_mode_is_unchanged_without_explicit_tests(self):
+        args = SimpleNamespace(mode="serial", test=None)
+        thunder.infer_mode_for_explicit_tests(args, [])
+        self.assertEqual(args.mode, "serial")
+
+
 class RunCommandTests(unittest.TestCase):
     def test_mode_default_and_test_override(self):
         run = {
@@ -231,6 +272,111 @@ class DependencyTests(unittest.TestCase):
             ),
             ("ready", []),
         )
+
+
+class RerunFailedTests(unittest.TestCase):
+    @staticmethod
+    def make_test(test_id, dependencies="", legacy_id=None):
+        info = {"TEST_ID": test_id, "TAGS": "mpi", "DEPENDS_ON": dependencies}
+        if legacy_id is not None:
+            info["LEGACY_TEST_ID"] = legacy_id
+        return {"id": test_id, "info": info}
+
+    @staticmethod
+    def write_run_info(campaign, test_id, mode, check_result=None, phase=None):
+        artifact = campaign / test_id if phase is None else campaign / phase / test_id
+        artifact.mkdir(parents=True)
+        lines = [f"Test name: {test_id}", f"Mode: {mode}"]
+        if check_result is not None:
+            lines.append(f"Check result: {check_result}")
+        (artifact / thunder.RUN_INFO_FILENAME).write_text(
+            "\n".join(lines) + "\n", encoding="utf-8"
+        )
+
+    def test_cli_accepts_latest_or_named_campaign(self):
+        parser = thunder.build_parser({"defaults": {"mode": "all"}}, Path("config.json"))
+        self.assertEqual(parser.parse_args(["--rerun-failed"]).rerun_failed, "latest")
+        self.assertEqual(
+            parser.parse_args(["--rerun-failed", "20260809_104554"]).rerun_failed,
+            "20260809_104554",
+        )
+
+    def test_campaign_results_include_failed_and_planned_missing_tests(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            campaign = Path(temporary_directory)
+            passed = self.make_test("passed")
+            failed = self.make_test("failed")
+            incomplete = self.make_test("incomplete")
+            thunder.write_campaign_plan(
+                campaign,
+                [("mpi", passed), ("serial", failed), ("mpi", incomplete)],
+            )
+            self.write_run_info(campaign, "passed", "mpi", "PASS")
+            self.write_run_info(campaign, "failed", "serial", "FAIL", phase="serial")
+
+            self.assertEqual(
+                thunder.load_campaign_results(campaign),
+                {
+                    ("mpi", "passed"): True,
+                    ("serial", "failed"): False,
+                    ("mpi", "incomplete"): False,
+                },
+            )
+
+    def test_passed_dependencies_are_restored_for_failed_tests(self):
+        dependency = self.make_test("dependency")
+        failed = self.make_test("failed", dependencies="dependency")
+        unrelated = self.make_test("unrelated")
+        tests = [dependency, failed, unrelated]
+        results = {
+            ("mpi", "dependency"): True,
+            ("mpi", "failed"): False,
+            ("mpi", "unrelated"): True,
+        }
+
+        rerun, observed, passed, non_passing = thunder.filter_rerun_failed_tests(
+            tests, tests, "mpi", results
+        )
+
+        self.assertCountEqual([test["id"] for test in rerun], ["dependency", "failed"])
+        self.assertEqual(observed, {"dependency", "failed", "unrelated"})
+        self.assertEqual(passed, {"dependency", "unrelated"})
+        self.assertEqual(non_passing, {"failed"})
+
+    def test_legacy_test_id_matches_previous_campaign(self):
+        renamed = self.make_test("new_name", legacy_id="old_name")
+        rerun, observed, _, non_passing = thunder.filter_rerun_failed_tests(
+            [renamed], [renamed], "mpi", {("mpi", "old_name"): False}
+        )
+        self.assertEqual([test["id"] for test in rerun], ["new_name"])
+        self.assertEqual(observed, {"new_name"})
+        self.assertEqual(non_passing, {"new_name"})
+
+    def test_latest_campaign_ignores_newer_empty_directories(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_root = Path(temporary_directory)
+            campaign = artifact_root / "20260809_100000"
+            thunder.write_campaign_plan(campaign, [("mpi", self.make_test("failed"))])
+            (artifact_root / "20260809_110000").mkdir()
+            self.assertEqual(thunder.latest_campaign(artifact_root), campaign)
+
+    def test_malformed_campaign_plan_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            campaign = Path(temporary_directory)
+            (campaign / thunder.CAMPAIGN_PLAN_FILENAME).write_text("[]\n", encoding="utf-8")
+            with self.assertRaisesRegex(thunder.ThunderError, "Invalid campaign plan"):
+                thunder.load_campaign_results(campaign)
+
+    def test_new_run_root_avoids_timestamp_collisions(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            artifact_root = Path(temporary_directory)
+            with mock.patch.object(thunder.time, "strftime", return_value="20260809_120000"):
+                (artifact_root / "20260809_120000").mkdir()
+                (artifact_root / "20260809_120000_1").mkdir()
+                self.assertEqual(
+                    thunder.new_run_root(artifact_root),
+                    artifact_root / "20260809_120000_2",
+                )
 
 
 class SlurmWaitTests(unittest.TestCase):
