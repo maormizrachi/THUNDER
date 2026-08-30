@@ -1088,14 +1088,22 @@ def isolated_build_directory(project_root: Path, build: Dict[str, Any],
         (isolated_id or "test")
 
 
+def build_directory_for_test(project_root: Path, build: Dict[str, Any],
+                             test: Dict[str, Any], args: argparse.Namespace,
+                             isolated_job: bool) -> Path:
+    if isolated_job and str(build.get("mode", "grouped")) == "grouped":
+        return isolated_build_directory(project_root, build, test, args)
+    return resolve_build_directory(
+        project_root, str(build.get("build_dir", "build_regression"))
+    )
+
+
 def build_plan(config: Dict[str, Any], args: argparse.Namespace, project_root: Path,
                test: Dict[str, Any], build: Dict[str, Any],
                isolated_job: bool = False) -> Tuple[List[str], List[str], Path]:
-    build_directory = resolve_build_directory(
-        project_root, str(build.get("build_dir", "build_regression"))
+    build_directory = build_directory_for_test(
+        project_root, build, test, args, isolated_job
     )
-    if isolated_job and str(build.get("mode", "grouped")) == "grouped":
-        build_directory = isolated_build_directory(project_root, build, test, args)
     nproc = getattr(args, "compile_jobs", args.nproc) if isolated_job else args.nproc
     binary_template = str(build.get("binary", "{build_dir}/examples/{build_target}"))
     mapping = placeholders(
@@ -1542,7 +1550,7 @@ def wait_for_job(job_id: str, test_id: str, status_label: str,
 
 
 def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Path,
-             test: Dict[str, Any], artifact: Path, grouped_binary_root: Path,
+             test: Dict[str, Any], artifact: Path,
              build: Dict[str, Any]) -> bool:
     info = test["info"]
     skip_build = as_bool(info.get("SKIP_BUILD", False))
@@ -1579,7 +1587,11 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
             return False
 
     run_command = run_command_value(info, run, args.mode)
-    mapping = placeholders(project_root, grouped_binary_root, test, binary, args)
+    build_directory = build_directory_for_test(
+        project_root, build, test, args,
+        not skip_build and run_mode == "slurm",
+    )
+    mapping = placeholders(project_root, build_directory, test, binary, args)
     command = shell_command(run_command, mapping)
     run_arguments = metadata_value(info, "RUN_ARGS", args.mode)
     if run_arguments:
@@ -1931,7 +1943,7 @@ def execute_selected_tests(config: Dict[str, Any], args: argparse.Namespace,
         if not args.dry_run:
             print_status(str(test["id"]), f"[{index}/{total}] Submitting...")
         passed = run_test(
-            test_config, args, test_root, test, artifact, test_root, build
+            test_config, args, test_root, test, artifact, build
         )
         results.append((str(test["id"]), passed))
         passed_by_id[str(test["id"])] = passed
@@ -1988,12 +2000,9 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
             config, args, project_root, test, build, True
         )
     run_command = run_command_value(info, run, args.mode)
-    if not skip_build and str(build.get("mode", "grouped")) == "grouped":
-        build_directory = isolated_build_directory(project_root, build, test, args)
-    else:
-        build_directory = resolve_build_directory(
-            project_root, str(build.get("build_dir", "build_regression"))
-        )
+    build_directory = build_directory_for_test(
+        project_root, build, test, args, not skip_build
+    )
     mapping = placeholders(project_root, build_directory, test, binary, args)
     command = shell_command(run_command, mapping)
     run_arguments = metadata_value(info, "RUN_ARGS", args.mode)

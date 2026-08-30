@@ -622,6 +622,71 @@ class IsolatedBuildDirectoryTests(unittest.TestCase):
             )
             self.assertNotEqual(gnu_binary, intel_binary)
 
+    def test_slurm_run_command_uses_isolated_build_directory(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            test_directory = root / "smoke"
+            artifact = root / "artifact"
+            test_directory.mkdir()
+            artifact.mkdir()
+            test = {
+                "id": "smoke",
+                "directory": test_directory,
+                "relative": "smoke",
+                "metadata": test_directory / "REGRESSION_INFO",
+                "info": {
+                    "TAGS": "mpi",
+                    "MPI_NP": "4",
+                    "RUN_COMMAND_MPI": 'launch "{build_dir}" "{binary}"',
+                },
+            }
+            build = {
+                "mode": "grouped",
+                "build_dir": "build",
+                "binary": "{test_dir}/smoke",
+                "configure_command": ["cmake", "-B", "{build_dir}"],
+                "build_command": ["cmake", "--build", "{build_dir}"],
+            }
+            config = {"run": {"mode": "slurm", "tasks": 1}, "environment": {}}
+            args = SimpleNamespace(
+                mode="mpi",
+                nproc=8,
+                compile_jobs=4,
+                partition=None,
+                exclude=None,
+                project=None,
+                config="gnuReleaseMPI",
+                local=False,
+                dry_run=True,
+                verbose=False,
+            )
+
+            result = thunder.prepare_slurm_commands(
+                config, args, root, test, artifact, build
+            )
+
+            self.assertIsNotNone(result)
+            _, run_job, _, _, _ = result
+            wrapped_run = run_job[run_job.index("--wrap") + 1]
+            isolated = root / "build" / "thunder_jobs" / "gnuReleaseMPI" / "smoke"
+            self.assertIn(f'launch "{isolated}"', wrapped_run)
+
+            with mock.patch.object(thunder, "initialize_run_info"), \
+                    mock.patch.object(thunder, "append_run_info") as append_run_info, \
+                    mock.patch.object(thunder, "print_command"):
+                self.assertTrue(
+                    thunder.run_test(config, args, root, test, artifact, build)
+                )
+
+            recorded_lines = [
+                line
+                for call in append_run_info.call_args_list
+                for line in call.args[1]
+            ]
+            self.assertIn(
+                f'Run command: launch "{isolated}"', "\n".join(recorded_lines)
+            )
+
 
 class RunDirectoryTests(unittest.TestCase):
     def test_input_directory_uses_run_dir_rel(self):
