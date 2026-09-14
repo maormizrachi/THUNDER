@@ -204,6 +204,8 @@ def shell_module_capture(info_path: Path, label: str) -> str:
 
 def shell_collect_outputs(run_directory: Path, artifact: Path, marker: Path) -> str:
     """Return shell code that copies outputs created during a run to its artifact."""
+    if run_directory.resolve() == artifact.resolve():
+        return f"rm -f {shlex.quote(str(marker))}"
     source_text = str(run_directory)
     source = shlex.quote(source_text)
     destination_root = shlex.quote(str(artifact))
@@ -223,6 +225,8 @@ def shell_collect_outputs(run_directory: Path, artifact: Path, marker: Path) -> 
 def collect_generated_outputs(project_root: Path, test: Dict[str, Any],
                               artifact: Path) -> None:
     """Reconcile source-cwd outputs into the artifact before checking."""
+    if as_bool(test["info"].get("DUAL_MODE", False)):
+        return
     run_start_epoch = info_epoch(artifact, "Run start time")
     if run_start_epoch == 0:
         return
@@ -682,14 +686,33 @@ def discover_tests(config: Dict[str, Any], project_root: Path) -> List[Dict[str,
             test_name = relative if relative != "." else test_directory.name
             info.setdefault("TEST_ID", test_name)
             info.setdefault("BUILD_TARGET", test_directory.name)
-            discovered.append({
+            entry = {
                 "info": info,
                 "directory": test_directory,
                 "metadata": metadata,
                 "namespace": namespace,
                 "provider": namespace,
                 "relative": relative,
-            })
+            }
+            if as_bool(info.get("DUAL_MODE", False)):
+                entry["family_id"] = str(info["TEST_ID"])
+                # Distinct identities survive concurrent phase selection and
+                # keep builds/results separate while sharing source and inputs.
+                for mode in ("mpi", "serial"):
+                    variant = dict(info)
+                    variant["TAGS"] = mode
+                    if mode == "serial":
+                        variant["TEST_ID"] = f"{info['TEST_ID']}_serial"
+                        variant["BUILD_TARGET"] = f"{info['BUILD_TARGET']}_serial"
+                        variant["MPI_NP"] = "1"
+                        variant["SLURM_NTASKS"] = "1"
+                    for key, value in info.items():
+                        suffix = f"_{mode.upper()}"
+                        if key.endswith(suffix):
+                            variant[key[:-len(suffix)]] = value
+                    discovered.append(dict(entry, info=variant))
+            else:
+                discovered.append(entry)
 
     names: Dict[str, int] = {}
     for item in discovered:
@@ -701,6 +724,9 @@ def discover_tests(config: Dict[str, Any], project_root: Path) -> List[Dict[str,
         else:
             item["id"] = base_name
         item["info"]["TEST_ID"] = item["id"]
+        family_id = item.get("family_id")
+        if family_id and names.get(family_id, 0) > 1:
+            item["family_id"] = f"{item['namespace']}/{family_id}"
     return discovered
 
 
@@ -726,6 +752,9 @@ def discover_all_tests(contexts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if names[local_id] > 1 else local_id
         )
         test["info"]["TEST_ID"] = test["id"]
+        family_id = test.get("family_id")
+        if family_id and names.get(family_id, 0) > 1:
+            test["family_id"] = f"{test['context_name']}/{family_id}"
     return tests
 
 
@@ -769,9 +798,11 @@ def selected_tests(tests: List[Dict[str, Any]], args: argparse.Namespace,
         wanted = set(args.test)
         aliases = {str(test["info"].get("LEGACY_TEST_ID")) for test in tests
                    if test["info"].get("LEGACY_TEST_ID")}
+        aliases.update(str(test["family_id"]) for test in selected if test.get("family_id"))
         selected = [
             test for test in selected
             if test["id"] in wanted or test["info"].get("LEGACY_TEST_ID") in wanted
+            or test.get("family_id") in wanted
         ]
         unknown = wanted - {str(test["id"]) for test in selected}
         unknown -= aliases
@@ -1105,7 +1136,8 @@ def build_plan(config: Dict[str, Any], args: argparse.Namespace, project_root: P
         project_root, build, test, args, isolated_job
     )
     nproc = getattr(args, "compile_jobs", args.nproc) if isolated_job else args.nproc
-    binary_template = str(build.get("binary", "{build_dir}/examples/{build_target}"))
+    binary_template = str(test["info"].get(
+        "BINARY", build.get("binary", "{build_dir}/examples/{build_target}")))
     mapping = placeholders(
         project_root, build_directory, test, Path(binary_template), args
     )
@@ -1330,6 +1362,14 @@ def test_input_directory(project_root: Path, test: Dict[str, Any]) -> Path:
     if configured:
         return (project_root / str(configured)).resolve()
     return Path(test["directory"]).resolve()
+
+
+def test_run_directory(project_root: Path, test: Dict[str, Any], artifact: Path) -> Path:
+    # Dual-mode runs may execute concurrently from the same source tree.
+    # Inputs remain in test_input_directory; generated files belong here.
+    if as_bool(test["info"].get("DUAL_MODE", False)):
+        return artifact.resolve()
+    return test_input_directory(project_root, test)
 
 
 
@@ -1633,7 +1673,7 @@ def run_test(config: Dict[str, Any], args: argparse.Namespace, project_root: Pat
     stdout_path = artifact / "run.stdout.log"
     stderr_path = artifact / "run.stderr.log"
     timeout_value = test_timeout_seconds(info, str(test["id"]), args.mode)
-    run_directory = test_input_directory(project_root, test)
+    run_directory = test_run_directory(project_root, test, artifact)
     if not run_directory.is_dir():
         append_run_info(artifact, [f"Error: Run directory not found: {run_directory}"])
         complete_run_info(artifact, "failed", "run directory not found")
@@ -2038,7 +2078,7 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
     stdout_path = artifact / "run.stdout.log"
     stderr_path = artifact / "run.stderr.log"
     timeout_value = test_timeout_seconds(info, str(test["id"]), args.mode)
-    run_directory = test_input_directory(project_root, test)
+    run_directory = test_run_directory(project_root, test, artifact)
     if not run_directory.is_dir():
         append_run_info(artifact, [f"Error: Run directory not found: {run_directory}"])
         return None

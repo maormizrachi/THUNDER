@@ -13,6 +13,58 @@ import thunder
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_dual_mode_shares_sources_but_separates_targets_and_outputs(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            example = root / "examples" / "densmore2012"
+            example.mkdir(parents=True)
+            (example / "REGRESSION_INFO").write_text(
+                'TAGS="mpi"\nDUAL_MODE=1\nMPI_NP=4\n'
+                'CHECK_FUNCTION="check_mpi"\n'
+                'CHECK_FUNCTION_SERIAL="check_serial"\n'
+                'RUN_ARGS=["--example"]\n'
+            )
+            tests = thunder.discover_tests(
+                {"discovery": {"test_roots": ["examples"]}}, root
+            )
+            self.assertEqual([t["id"] for t in tests],
+                             ["densmore2012", "densmore2012_serial"])
+            mpi, serial = tests
+            self.assertEqual(mpi["directory"], serial["directory"])
+            self.assertEqual(serial["info"]["BUILD_TARGET"], "densmore2012_serial")
+            self.assertEqual(serial["info"]["MPI_NP"], "1")
+            self.assertEqual(serial["info"]["SLURM_NTASKS"], "1")
+            self.assertEqual(serial["info"]["CHECK_FUNCTION"], "check_serial")
+            self.assertEqual(mpi["info"]["CHECK_FUNCTION"], "check_mpi")
+            self.assertTrue(thunder.test_matches_mode(serial, "serial"))
+            self.assertFalse(thunder.test_matches_mode(serial, "mpi"))
+            self.assertTrue(thunder.test_matches_mode(mpi, "mpi"))
+            args = SimpleNamespace(mode="all", test=["densmore2012"], category=None)
+            self.assertEqual(thunder.selected_tests(tests, args, {}), tests)
+            args.mode = "serial"
+            self.assertEqual(thunder.selected_tests(tests, args, {}), [serial])
+            run = {"default_command": "{binary}",
+                   "default_commands": {"mpi": "mpirun -np 4 {binary}"}}
+            self.assertEqual(thunder.run_command_value(serial["info"], run, "serial"),
+                             "{binary}")
+            paths = [thunder.test_run_directory(root, t, root / "results" / t["id"])
+                     for t in tests]
+            self.assertNotEqual(*paths)
+            self.assertEqual(paths[1], root / "results" / "densmore2012_serial")
+            paths[1].mkdir(parents=True)
+            output = paths[1] / "profile.txt"
+            output.write_text("saved result\n")
+            marker = paths[1] / ".start"
+            marker.touch()
+            subprocess.run(["bash", "-c", thunder.shell_collect_outputs(
+                paths[1], paths[1], marker)], check=True)
+            self.assertEqual(output.read_text(), "saved result\n")
+            self.assertFalse(marker.exists())
+            # Rechecking must never import another run's source-cwd output.
+            with mock.patch.object(thunder, "info_epoch") as epoch:
+                thunder.collect_generated_outputs(root, serial, paths[1])
+                epoch.assert_not_called()
+
     def test_subproject_configs_are_loaded_recursively(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -583,6 +635,37 @@ class BuildFreeTests(unittest.TestCase):
 
 
 class IsolatedBuildDirectoryTests(unittest.TestCase):
+    def test_metadata_binary_can_reuse_a_shared_build_target(self):
+        root = Path("/tmp/project")
+        test = {
+            "id": "densmore2012_mc_ddmc",
+            "directory": root / "examples" / "densmore2012_mc_ddmc",
+            "relative": "densmore2012_mc_ddmc",
+            "metadata": root / "examples" / "densmore2012_mc_ddmc" / "REGRESSION_INFO",
+            "info": {
+                "BUILD_TARGET": "densmore2012_mc",
+                "BINARY": "{project_root}/examples/densmore2012_mc/densmore2012_mc",
+            },
+        }
+        build = {
+            "mode": "grouped",
+            "build_dir": "build",
+            "configure_command": ["cmake", "-B", "{build_dir}"],
+            "build_command": ["cmake", "--build", "{build_dir}"],
+        }
+        args = SimpleNamespace(
+            config="gnuReleaseMPI", mode="mpi", nproc=8, compile_jobs=4
+        )
+
+        _, build_command, binary = thunder.build_plan(
+            {}, args, root, test, build, True
+        )
+
+        self.assertEqual(
+            binary, root / "examples" / "densmore2012_mc" / "densmore2012_mc"
+        )
+        self.assertEqual(build_command[-2:], ["--target", "densmore2012_mc"])
+
     def test_grouped_slurm_builds_are_isolated_by_profile_and_test(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
