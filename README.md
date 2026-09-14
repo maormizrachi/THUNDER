@@ -146,6 +146,7 @@ Useful metadata fields include:
 | Field | Purpose |
 | --- | --- |
 | `TAGS` | `serial`, `mpi`, or project-defined tags |
+| `DUAL_MODE` | `1` discovers MPI `<id>` and serial `<id>_serial` entries from one directory; serial defaults to target `<build_target>_serial` and one task |
 | `CATEGORY` | One value from configured `test_categories`; required when that list is present |
 | `TEST_ID` | Optional explicit ID |
 | `BUILD_TARGET` | Target for a grouped build |
@@ -260,3 +261,5 @@ an explicit development override that performs the build and run locally.
 Use `--dry-run` first when adding or changing a test. It exposes the exact
 resolved CMake, build, run, and SLURM commands without changing build or test
 state.
+
+Dual-mode benchmarks run in their separate artifact directories, so concurrent serial and MPI runs cannot overwrite outputs. Keep reference inputs in the shared source directory and resolve them explicitly (for example with a compiled source path). Use `RUN_ARGS` with the configured mode-specific default launchers, or supply `RUN_COMMAND_SERIAL` and `RUN_COMMAND_MPI`. Metadata ending in `_SERIAL` or `_MPI` overrides the corresponding field during discovery, including `BUILD_TARGET`, `BINARY`, and `CHECK_FUNCTION`. CMake or the project build system must provide both targets. `--test <id> --mode all` runs both discovered entries; `--mode serial` and `--mode mpi` select the respective entries.
