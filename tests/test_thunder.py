@@ -583,6 +583,37 @@ class BuildFreeTests(unittest.TestCase):
 
 
 class IsolatedBuildDirectoryTests(unittest.TestCase):
+    def test_metadata_binary_can_reuse_a_shared_build_target(self):
+        root = Path("/tmp/project")
+        test = {
+            "id": "densmore2012_mc_ddmc",
+            "directory": root / "examples" / "densmore2012_mc_ddmc",
+            "relative": "densmore2012_mc_ddmc",
+            "metadata": root / "examples" / "densmore2012_mc_ddmc" / "REGRESSION_INFO",
+            "info": {
+                "BUILD_TARGET": "densmore2012_mc",
+                "BINARY": "{project_root}/examples/densmore2012_mc/densmore2012_mc",
+            },
+        }
+        build = {
+            "mode": "grouped",
+            "build_dir": "build",
+            "configure_command": ["cmake", "-B", "{build_dir}"],
+            "build_command": ["cmake", "--build", "{build_dir}"],
+        }
+        args = SimpleNamespace(
+            config="gnuReleaseMPI", mode="mpi", nproc=8, compile_jobs=4
+        )
+
+        _, build_command, binary = thunder.build_plan(
+            {}, args, root, test, build, True
+        )
+
+        self.assertEqual(
+            binary, root / "examples" / "densmore2012_mc" / "densmore2012_mc"
+        )
+        self.assertEqual(build_command[-2:], ["--target", "densmore2012_mc"])
+
     def test_grouped_slurm_builds_are_isolated_by_profile_and_test(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)

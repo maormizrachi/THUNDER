@@ -1097,7 +1097,8 @@ def build_plan(config: Dict[str, Any], args: argparse.Namespace, project_root: P
     if isolated_job and str(build.get("mode", "grouped")) == "grouped":
         build_directory = isolated_build_directory(project_root, build, test, args)
     nproc = getattr(args, "compile_jobs", args.nproc) if isolated_job else args.nproc
-    binary_template = str(build.get("binary", "{build_dir}/examples/{build_target}"))
+    binary_template = str(test["info"].get(
+        "BINARY", build.get("binary", "{build_dir}/examples/{build_target}")))
     mapping = placeholders(
         project_root, build_directory, test, Path(binary_template), args
     )

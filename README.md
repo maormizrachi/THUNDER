@@ -149,6 +149,7 @@ Useful metadata fields include:
 | `CATEGORY` | One value from configured `test_categories`; required when that list is present |
 | `TEST_ID` | Optional explicit ID |
 | `BUILD_TARGET` | Target for a grouped build |
+| `BINARY` | Path to the executable when it is built by a shared target |
 | `BUILD_TEST_NAME` | Source/name for a per-test build |
 | `BUILD_ARGS` | Additional build arguments |
 | `RUN_COMMAND` | Command executed from the test source/input directory |
