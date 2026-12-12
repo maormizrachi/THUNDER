@@ -18,7 +18,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 
 # Global registry of SLURM job IDs submitted by this process.
@@ -199,6 +199,25 @@ def shell_module_capture(info_path: Path, label: str) -> str:
         f"elif command -v module >/dev/null 2>&1; then "
         f"module list >>{quoted_path} 2>&1 || true; "
         f"else printf '%s\\n' 'ml/module command unavailable' >>{quoted_path}; fi"
+    )
+
+
+def shell_thread_binding(threads: int) -> str:
+    """Shell line giving each MPI rank its own cores for its threads.
+
+    SLURM's --cpus-per-task reserves the cores, but mpirun places the ranks itself, and most implementations pin a
+    rank to one core. The line asks `mpirun --version` in the job's own environment which MPI it is and exports that
+    implementation's setting, so the tests' mpirun lines need no change. Open MPI 5 accepts cores per rank only on
+    the command line (the environment form makes mpirun fail), so there the ranks are left unbound instead.
+    """
+    return (
+        'case "$(mpirun --version 2>&1)" in '
+        f'*"Open MPI) 4."*) export OMPI_MCA_rmaps_base_cpus_per_rank={threads} '
+        'OMPI_MCA_hwloc_base_binding_policy=core ;; '
+        '*"Open MPI"*) export PRTE_MCA_hwloc_default_binding_policy=none ;; '
+        '*"Intel(R) MPI"*) export I_MPI_PIN_DOMAIN=omp ;; '
+        f'*HYDRA*|*MPICH*) export HYDRA_BINDING=core:{threads} ;; '
+        'esac'
     )
 
 
@@ -561,6 +580,10 @@ def build_parser(config: Dict[str, Any], config_path: Path) -> argparse.Argument
     parser.add_argument("--local", action="store_true", help="Run SLURM tests directly")
     parser.add_argument("--partition", help="Override the SLURM partition")
     parser.add_argument("--exclude", help="Exclude SLURM nodes (comma-separated names/ranges)")
+    parser.add_argument("--use-threads", action="store_true",
+                        help="Give each rank of a test sized by SLURM_MEM_PER_CPU the cores its node's memory leaves "
+                             "idle, as threads: cores per node / ranks per node, at most a socket's share when ranks "
+                             "share sockets (--cpus-per-task, OMP_NUM_THREADS)")
     parser.add_argument("--project", help="SLURM project/account for submitted jobs")
     parser.add_argument("--sequential", action="store_true", help="Run tests sequentially (alias for --no-concurrent)")
     parser.add_argument("--no-concurrent", action="store_true", help="Run tests sequentially")
@@ -1502,10 +1525,32 @@ def _partition_node_expressions(partition: Optional[str]) -> List[str]:
     return node_expressions
 
 
-def _slurm_node_memories_mb(
+class SlurmNode(NamedTuple):
+    memory_mb: int
+    cores: int  # physical cores; 0 when scontrol does not report them
+    sockets: int  # 0 when scontrol does not report them
+
+    def cores_per_task(self, tasks_per_node: int) -> int:
+        """The cores each of tasks_per_node ranks can have: an equal share of the node, and when ranks must share
+        sockets, no more than a socket's share, so that their threads do not outnumber the socket's cores."""
+        share = self.cores // tasks_per_node
+        if self.sockets > 0 and tasks_per_node > self.sockets:
+            tasks_per_socket = -(-tasks_per_node // self.sockets)
+            share = min(share, (self.cores // self.sockets) // tasks_per_socket)
+        return share
+
+
+class NodeFit(NamedTuple):
+    tasks_per_node: int
+    minimum_memory_mb: int
+    maximum_memory_mb: int
+    cores_per_task: int  # the cores each of tasks_per_node ranks can have on every eligible node
+
+
+def _slurm_nodes(
     partition: Optional[str], excluded_nodes: Optional[str]
-) -> List[int]:
-    """Return configured RealMemory values for the selected SLURM nodes."""
+) -> List[SlurmNode]:
+    """Return the configured memory and cores of the selected SLURM nodes."""
     node_records: List[str] = []
     for node_expression in _partition_node_expressions(partition):
         node_records.extend(_scontrol_show("node", node_expression))
@@ -1517,35 +1562,37 @@ def _slurm_node_memories_mb(
             for record in _scontrol_show("node", excluded_nodes)
         }
 
-    node_memories: Dict[str, int] = {}
+    nodes: Dict[str, SlurmNode] = {}
     for record in node_records:
         node_name = _scontrol_field(record, "NodeName")
         memory_mb = parse_slurm_memory_mb(_scontrol_field(record, "RealMemory"))
+        cpus = int(_scontrol_field(record, "CPUTot") or 0)
+        threads_per_core = int(_scontrol_field(record, "ThreadsPerCore") or 1)
         if node_name and node_name not in excluded_names and memory_mb > 0:
-            node_memories[node_name] = memory_mb
-    return list(node_memories.values())
+            sockets = int(_scontrol_field(record, "Sockets") or 0)
+            nodes[node_name] = SlurmNode(memory_mb, cpus // max(1, threads_per_core), sockets)
+    return list(nodes.values())
 
 
 def compute_tasks_per_node(
     memory_per_cpu: str,
     partition: Optional[str],
     excluded_nodes: Optional[str] = None,
-) -> Tuple[int, int, int]:
-    """Return safe tasks per eligible node and configured memory range in MiB."""
+) -> NodeFit:
+    """Return safe tasks per eligible node, the configured memory range in MiB, and the cores per task."""
     required_mb = parse_slurm_memory_mb(memory_per_cpu)
     if required_mb <= 0:
         raise ThunderError(f"Invalid memory per CPU value: {memory_per_cpu}")
-    node_memories = _slurm_node_memories_mb(partition, excluded_nodes)
-    if not node_memories:
+    nodes = _slurm_nodes(partition, excluded_nodes)
+    if not nodes:
         raise ThunderError("scontrol returned no usable node memory for the selected partition")
-    minimum_mb = min(node_memories)
-    maximum_mb = max(node_memories)
-    eligible_memories = [memory_mb for memory_mb in node_memories if memory_mb >= required_mb]
-    tasks_per_node = (
-        min(memory_mb // required_mb for memory_mb in eligible_memories)
-        if eligible_memories else 0
-    )
-    return tasks_per_node, minimum_mb, maximum_mb
+    memories = [node.memory_mb for node in nodes]
+    eligible = [node for node in nodes if node.memory_mb >= required_mb]
+    if not eligible:
+        return NodeFit(0, min(memories), max(memories), 0)
+    tasks_per_node = min(node.memory_mb // required_mb for node in eligible)
+    cores_per_task = max(1, min(node.cores_per_task(tasks_per_node) for node in eligible))
+    return NodeFit(tasks_per_node, min(memories), max(memories), cores_per_task)
 
 
 def format_node_memory_range(minimum_mb: int, maximum_mb: int) -> str:
@@ -2176,19 +2223,20 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
     )
     node_count = metadata_value(info, "SLURM_NODES", args.mode)
     memory_tasks_per_node = 0
+    threads_per_task = int(metadata_value(info, "THREADS_PER_RANK", args.mode, 1))
+    explicit_threads = threads_per_task > 1
     if memory_per_cpu and task_count:
-        (
-            memory_tasks_per_node,
-            minimum_node_memory_mb,
-            maximum_node_memory_mb,
-        ) = compute_tasks_per_node(
+        fit = compute_tasks_per_node(
             str(memory_per_cpu),
             str(selected_partition) if selected_partition else None,
             getattr(args, "exclude", None),
         )
+        memory_tasks_per_node = fit.tasks_per_node
+        if getattr(args, "use_threads", False) and not explicit_threads:
+            threads_per_task = fit.cores_per_task
         if memory_tasks_per_node <= 0:
             available_memory = format_node_memory_range(
-                minimum_node_memory_mb, maximum_node_memory_mb
+                fit.minimum_memory_mb, fit.maximum_memory_mb
             )
             raise ThunderError(
                 f"{test['id']}: {memory_per_cpu} per CPU exceeds available SLURM node memory "
@@ -2225,7 +2273,18 @@ def prepare_slurm_commands(config: Dict[str, Any], args: argparse.Namespace,
             run_job_cmd.append("--exclusive")
     if node_count:
         run_job_cmd.append(f"--nodes={node_count}")
-    if memory_per_cpu:
+    has_cpus_per_task_argument = any(
+        item in {"-c", "--cpus-per-task"} or item.startswith("--cpus-per-task=")
+        for item in extra_slurm_args
+    )
+    if threads_per_task > 1 and not has_cpus_per_task_argument:
+        # The rank's cores share its memory: SLURM counts memory per CPU
+        run_job_cmd.append(f"--cpus-per-task={threads_per_task}")
+        if memory_per_cpu:
+            run_job_cmd.append(f"--mem-per-cpu={parse_slurm_memory_mb(str(memory_per_cpu)) // threads_per_task}M")
+        export_lines.append(f"export OMP_NUM_THREADS={threads_per_task}")
+        export_lines.append(shell_thread_binding(threads_per_task))
+    elif memory_per_cpu:
         run_job_cmd.append(f"--mem-per-cpu={memory_per_cpu}")
     if exclusive_requested(info, args.mode, extra_slurm_args) and "--exclusive" not in run_job_cmd:
         run_job_cmd.append("--exclusive")

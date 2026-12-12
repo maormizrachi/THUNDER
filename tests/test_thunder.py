@@ -172,7 +172,7 @@ class SlurmMemoryTests(unittest.TestCase):
         ) as run_mock:
             result = thunder.compute_tasks_per_node("20G", "socket")
 
-        self.assertEqual(result, (3, 1, 63645))
+        self.assertEqual(result, (3, 1, 63645, 1))
         self.assertEqual(
             run_mock.call_args_list,
             [
@@ -208,7 +208,7 @@ class SlurmMemoryTests(unittest.TestCase):
         ):
             result = thunder.compute_tasks_per_node("10G", None)
 
-        self.assertEqual(result, (6, 63645, 63645))
+        self.assertEqual(result, (6, 63645, 63645, 1))
 
     def test_compute_tasks_per_node_honors_excluded_nodes(self):
         partition_result = SimpleNamespace(
@@ -236,7 +236,7 @@ class SlurmMemoryTests(unittest.TestCase):
         ):
             result = thunder.compute_tasks_per_node("20G", "socket", "d26g1")
 
-        self.assertEqual(result, (3, 63645, 63645))
+        self.assertEqual(result, (3, 63645, 63645, 1))
 
     def test_compute_tasks_per_node_returns_zero_when_no_node_is_eligible(self):
         partition_result = SimpleNamespace(
@@ -254,7 +254,53 @@ class SlurmMemoryTests(unittest.TestCase):
         ):
             result = thunder.compute_tasks_per_node("20G", "socket")
 
-        self.assertEqual(result, (0, 1024, 1024))
+        self.assertEqual(result, (0, 1024, 1024, 0))
+
+    def test_compute_tasks_per_node_gives_each_task_the_idle_cores(self):
+        partition_result = SimpleNamespace(
+            returncode=0,
+            stdout="PartitionName=socket Default=NO Nodes=d26g[1-2]\n",
+            stderr="",
+        )
+        node_result = SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "NodeName=d26g1 CPUTot=16 RealMemory=63645 ThreadsPerCore=1 Partitions=socket\n"
+                "NodeName=d26g2 CPUTot=32 RealMemory=63645 ThreadsPerCore=2 Partitions=socket\n"
+            ),
+            stderr="",
+        )
+        with mock.patch.object(
+            thunder.subprocess, "run", side_effect=[partition_result, node_result]
+        ):
+            result = thunder.compute_tasks_per_node("15G", "socket")
+
+        self.assertEqual(result, (4, 63645, 63645, 4))
+
+    def test_compute_tasks_per_node_keeps_threads_within_a_socket(self):
+        partition_result = SimpleNamespace(
+            returncode=0,
+            stdout="PartitionName=socket Default=NO Nodes=d26g1\n",
+            stderr="",
+        )
+        node_result = SimpleNamespace(
+            returncode=0,
+            stdout="NodeName=d26g1 CPUTot=16 Sockets=2 RealMemory=63645 ThreadsPerCore=1 Partitions=socket\n",
+            stderr="",
+        )
+        with mock.patch.object(
+            thunder.subprocess, "run", side_effect=[partition_result, node_result]
+        ):
+            result = thunder.compute_tasks_per_node("20G", "socket")
+
+        # 3 ranks per node: 16 // 3 = 5 cores each, but two ranks share an 8-core socket, so 4
+        self.assertEqual(result, (3, 63645, 63645, 4))
+
+    def test_one_rank_per_node_may_span_both_sockets(self):
+        node = thunder.SlurmNode(63645, 16, 2)
+        self.assertEqual(node.cores_per_task(1), 16)
+        self.assertEqual(node.cores_per_task(2), 8)
+        self.assertEqual(node.cores_per_task(4), 4)
 
     def test_node_memory_range_uses_one_value_when_uniform(self):
         self.assertEqual(thunder.format_node_memory_range(63645, 63645), "63645 MiB")
@@ -632,6 +678,76 @@ class BuildFreeTests(unittest.TestCase):
             wrapped_run = run_job[run_job.index("--wrap") + 1]
             self.assertNotIn("test -x", wrapped_run)
             self.assertIn("echo aggregate", wrapped_run)
+
+
+class UseThreadsTests(unittest.TestCase):
+    def run_job(self, use_threads, **metadata):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            test_directory = root / "slab"
+            artifact = root / "artifact"
+            test_directory.mkdir()
+            artifact.mkdir()
+            test = {
+                "id": "slab",
+                "relative": "slab",
+                "directory": test_directory,
+                "metadata": test_directory / "REGRESSION_INFO",
+                "provider": "rich",
+                "info": {
+                    "TEST_ID": "slab",
+                    "TAGS": "mpi",
+                    "SKIP_BUILD": "YES",
+                    "RUN_COMMAND": "echo slab",
+                    "SLURM_NTASKS": "8",
+                    "SLURM_MEM_PER_CPU": "15G",
+                    "TIMEOUT": "60",
+                    **metadata,
+                },
+            }
+            test["info"] = {key: value for key, value in test["info"].items() if value is not None}
+            config = {"runs": {"rich": {"mode": "slurm", "tasks": 1}}, "environment": {}}
+            args = SimpleNamespace(
+                mode="mpi", nproc=8, compile_jobs=8, partition="socket", exclude=None,
+                project=None, config="gnuReleaseMPI", use_threads=use_threads,
+            )
+            fit = thunder.NodeFit(4, 63645, 63645, 4)
+            with mock.patch.object(thunder, "compute_tasks_per_node", return_value=fit):
+                result = thunder.prepare_slurm_commands(
+                    config, args, root, test, artifact, {"build_dir": "build"}
+                )
+            return result[1]
+
+    def test_use_threads_gives_each_rank_the_idle_cores_and_splits_its_memory(self):
+        run_job = self.run_job(True)
+        self.assertIn("--ntasks-per-node=4", run_job)
+        self.assertIn("--nodes=2", run_job)
+        self.assertIn("--cpus-per-task=4", run_job)
+        self.assertIn("--mem-per-cpu=3840M", run_job)
+        wrapped = run_job[run_job.index("--wrap") + 1]
+        self.assertIn("export OMP_NUM_THREADS=4", wrapped)
+        self.assertIn(thunder.shell_thread_binding(4), wrapped)
+
+    def test_without_use_threads_each_rank_has_one_cpu(self):
+        run_job = self.run_job(False)
+        self.assertIn("--ntasks-per-node=4", run_job)
+        self.assertIn("--mem-per-cpu=15G", run_job)
+        self.assertFalse(any(item.startswith("--cpus-per-task") for item in run_job))
+        self.assertNotIn("OMP_NUM_THREADS", run_job[run_job.index("--wrap") + 1])
+        self.assertNotIn("mpirun --version", run_job[run_job.index("--wrap") + 1])
+
+    def test_threads_per_rank_gives_each_rank_that_many_cores(self):
+        run_job = self.run_job(False, THREADS_PER_RANK="8", SLURM_MEM_PER_CPU=None)
+        self.assertIn("--cpus-per-task=8", run_job)
+        self.assertFalse(any(item.startswith("--mem-per-cpu") for item in run_job))
+        wrapped = run_job[run_job.index("--wrap") + 1]
+        self.assertIn("export OMP_NUM_THREADS=8", wrapped)
+        self.assertIn(thunder.shell_thread_binding(8), wrapped)
+
+    def test_threads_per_rank_takes_precedence_over_use_threads(self):
+        run_job = self.run_job(True, THREADS_PER_RANK="2")
+        self.assertIn("--cpus-per-task=2", run_job)
+        self.assertIn("--mem-per-cpu=7680M", run_job)
 
 
 class IsolatedBuildDirectoryTests(unittest.TestCase):

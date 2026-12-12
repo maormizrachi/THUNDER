@@ -162,6 +162,7 @@ Useful metadata fields include:
 | `SLURM_PARTITION` | SLURM partition |
 | `SLURM_NODES` | Requested nodes |
 | `SLURM_MEM_PER_CPU` | Requested memory per CPU |
+| `THREADS_PER_RANK` | Threads of each rank: `--cpus-per-task`, `OMP_NUM_THREADS`, and the binding setting of the job's MPI, as with `--use-threads` (SLURM runs; takes precedence over `--use-threads`) |
 | `CHECK_FUNCTION` | Function from the configured check library |
 | `DEPENDS_ON` | Space-separated prerequisite test IDs |
 | `SKIP_BUILD` | Set to `YES` for run/check-only aggregate tests |
@@ -220,6 +221,7 @@ The same commands work directly with the package:
 | `--dry-run` | Print configure, build, and run commands without executing |
 | `--local` | Run SLURM-configured tests directly |
 | `--partition NAME` | Override the SLURM partition |
+| `--use-threads` | For tests sized by `SLURM_MEM_PER_CPU`, give each rank the cores its node's memory leaves idle (cores per node / ranks per node, and no more than a socket's share when ranks share sockets) as threads: `--cpus-per-task`, `OMP_NUM_THREADS`, and the binding setting of the job's MPI (detected from `mpirun --version`: Open MPI 4/5, Intel MPI, MPICH) so that `mpirun` gives each rank its cores |
 | `--verbose` | Print additional command information |
 | `--keep-artifacts` | Keep successful run artifacts |
 | `--artifact-dir PATH` | Override the artifact root |
