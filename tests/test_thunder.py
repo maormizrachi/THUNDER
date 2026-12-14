@@ -968,6 +968,58 @@ class RunDirectoryTests(unittest.TestCase):
                 "profile",
             )
 
+    def test_build_job_requests_single_node_cpus(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            test_directory = root / "cases" / "demo"
+            artifact = root / "artifact"
+            test_directory.mkdir(parents=True)
+            artifact.mkdir()
+            test = {
+                "id": "demo",
+                "relative": "demo",
+                "directory": test_directory,
+                "metadata": test_directory / "REGRESSION_INFO",
+                "provider": "rich",
+                "info": {
+                    "TEST_ID": "demo",
+                    "TAGS": "serial",
+                    "RUN_COMMAND": "\"${RICH_BIN}\"",
+                    "TIMEOUT": "60",
+                },
+            }
+            config = {
+                "builds": {
+                    "rich": {
+                        "mode": "grouped",
+                        "build_dir": "build",
+                        "configure_command": ["cmake", "-S", "{project_root}", "-B", "{build_dir}"],
+                        "build_command": ["cmake", "--build", "{build_dir}", "-j", "{nproc}"],
+                        "binary": "{build_dir}/demo",
+                    }
+                },
+                "runs": {"rich": {"mode": "slurm", "tasks": 1}},
+                "environment": {},
+            }
+            args = SimpleNamespace(
+                mode="serial",
+                nproc=8,
+                compile_jobs=8,
+                partition="socket",
+                exclude=None,
+                project=None,
+                config="intelRelease",
+            )
+            result = thunder.prepare_slurm_commands(
+                config, args, root, test, artifact, config["builds"]["rich"]
+            )
+            self.assertIsNotNone(result)
+            build_job, _, _, _, _ = result
+            self.assertIn("--nodes=1", build_job)
+            self.assertIn("--ntasks=1", build_job)
+            self.assertIn("--cpus-per-task=8", build_job)
+            self.assertNotIn("--ntasks=8", build_job)
+
 
 if __name__ == "__main__":
     unittest.main()
